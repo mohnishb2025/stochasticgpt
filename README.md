@@ -14,6 +14,10 @@ those PDFs say, and cites the file and page each answer comes from.
 - **Chapter-aware**: each PDF's chapter number and title are read from its first page. Answers
   cite "Chapter 8: Queueing Theory, PDF page 3", questions that name a chapter ("explain
   chapter 8") search only that chapter, and the tutor knows the full list of indexed chapters.
+- **Follow-up questions**: in the web app the tutor sees the last few turns of the
+  conversation, and a follow-up such as "explain this process like I'm five" is rewritten into a
+  standalone search ("explain conditional probability (chapter 3) like I'm five") before
+  retrieving excerpts.
 - **Question log and feedback**: every question, the excerpts retrieved for it and the answer are
   logged locally, with thumbs up/down and comments from the web app; `stochasticgpt report`
   turns the log into a list of things to improve.
@@ -125,7 +129,7 @@ stochasticgpt ask "What is the memoryless property of the exponential distributi
 | `stochasticgpt ingest` | Reads every PDF under the data directory, splits pages into chunks, embeds them and writes a fresh index. Run it again whenever you add, remove or change PDFs. |
 | `stochasticgpt ask "<question>"` | Answers one question, streaming the reply, then lists the excerpts used. `--no-sources` hides them. |
 | `stochasticgpt doctor` | Checks the API key, PDFs, index (and whether it is out of date) and whether both models are in NVIDIA's catalog. `--live` also makes one embedding call and one chat call. Exits with status 1 if anything is wrong. |
-| `stochasticgpt report` | Summarises the question log: outcomes and response times, thumbs-down answers with comments, questions whose best excerpt scored low (`--weak-score`, default 0.25), answers saying the material was missing, errors, and which chapters answers came from or were never used. `--limit` caps each list (default 10). |
+| `stochasticgpt report` | Summarises the question log: outcomes and response times, thumbs-down answers with comments, questions whose best excerpt scored low (`--weak-score`, default 0.25), answers saying the material was missing, errors and interrupted answers, and which chapters answers came from or were never used. Follow-ups show what they were searched as. `--limit` caps each list (default 10). |
 | `stochasticgpt ui [streamlit options]` | Starts the Streamlit app. Extra options go to `streamlit run`, for example `stochasticgpt ui --server.port 8600`. |
 | `python -m stochasticgpt ...` | Same commands without the console script. |
 
@@ -147,6 +151,7 @@ you run the command from.
 | `STOCHASTICGPT_TEMPERATURE` | `0.2` | Sampling temperature (0.0-1.0). |
 | `STOCHASTICGPT_MAX_TOKENS` | `2048` | Maximum tokens the chat model may generate per answer. |
 | `STOCHASTICGPT_THINKING` | `off` | `off`: answer immediately. `on`: let the model reason first (slower; reasoning tokens count against `MAX_TOKENS`). `default`: send no setting, for chat models that do not accept it. Applies to models whose chat template supports `enable_thinking`, such as the Nemotron family. |
+| `STOCHASTICGPT_HISTORY_TURNS` | `3` | Earlier question/answer pairs sent with a follow-up in the web app (0-10). `0` answers every question on its own and skips the rewrite call. |
 | `STOCHASTICGPT_LOGGING` | `on` | `off` stops writing the question log (and hides the feedback buttons). |
 | `STOCHASTICGPT_LOG_FILE` | `logs/interactions.jsonl` | Where the question log is written. |
 | `NVIDIA_USAGE_TELEMETRY_ENABLED` | (on) | Set to `false` to stop the NVIDIA LangChain client from sending its content-free hourly usage counts. |
@@ -159,8 +164,10 @@ key.
 ## Question log, feedback and report
 
 The CLI and the web app append one JSON line per question to `logs/interactions.jsonl`: the
-question, the retrieved excerpts (file, chapter, page, similarity score), the answer, response
-times, the models used, and whether it ended in an error. Under each answer in the web app,
+question, what was searched (the question, or its rewrite for a follow-up), the retrieved
+excerpts (file, chapter, page, similarity score), the answer, response times, the models used,
+and whether it was answered, cut off (`interrupted`, for example by reloading the page) or ended
+in an error. Under each answer in the web app,
 thumbs up/down record a rating, and thumbs down asks what was wrong. The format is described in
 [docs/DATA_MODEL.md](docs/DATA_MODEL.md#interaction-log).
 
@@ -174,7 +181,7 @@ The report lists what to look at first:
 - **Weak retrieval**: questions whose best excerpt scored below the threshold. Either the course
   does not cover the topic, or retrieval missed it.
 - **Answers saying the material was missing**, found by their wording (a heuristic).
-- **Errors and empty replies**, with the error message.
+- **Errors, empty and interrupted replies**, with the error message.
 - **Chapter usage**, including chapters no question ever reached.
 
 ### Viewing the log
@@ -260,6 +267,7 @@ other people use your copy of the app, tell them their questions are logged, or 
 | "The model returned no answer text" | A reasoning model used the whole token budget thinking. Raise `STOCHASTICGPT_MAX_TOKENS` or set `STOCHASTICGPT_THINKING=off`. |
 | `HTTP 429` | Free-tier rate limit. Wait a minute and retry. |
 | `Index format v1 is not supported (expected v2)` | The index was built by version 0.2 (before chapter detection). Run `stochasticgpt ingest` once. |
+| A follow-up question gets unrelated sources | Run `stochasticgpt report`: it shows what the follow-up was "searched as". Only follow-ups with a pointing word ("this", "that", "it", "last", ...) or of four words or fewer are rewritten; otherwise name the topic or chapter in the question. |
 | The tutor seems unaware of a chapter | Run `stochasticgpt doctor` to check the index matches your PDFs, and ask "What chapters do you have?": the answer is the list of indexed chapters. Chapter titles come from each PDF's first page; a file whose first page does not start with a title and an `N.1` heading is listed by its file name instead. |
 
 ## Project layout

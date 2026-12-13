@@ -47,6 +47,9 @@ class Settings:
     # reasoning tokens count against max_tokens), "default" sends nothing and lets the model
     # decide. Use "default" for models that reject the `chat_template_kwargs` parameter.
     thinking: str = "off"
+    # Earlier question/answer pairs sent with a follow-up question, and used to rewrite it into a
+    # standalone search query. 0 answers every question on its own (no extra model call).
+    history_turns: int = 3
     # Local log of questions, retrieved excerpts, answers and feedback (see interactions.py).
     logging: bool = True
     log_file: Path = DEFAULT_LOG_FILE
@@ -65,6 +68,8 @@ class Settings:
             raise ConfigError("STOCHASTICGPT_TEMPERATURE must be between 0.0 and 1.0.")
         if self.max_tokens < 1:
             raise ConfigError("STOCHASTICGPT_MAX_TOKENS must be a positive integer.")
+        if not 0 <= self.history_turns <= 10:
+            raise ConfigError("STOCHASTICGPT_HISTORY_TURNS must be between 0 and 10.")
         if self.thinking not in THINKING_MODES:
             raise ConfigError(
                 f"STOCHASTICGPT_THINKING must be one of {', '.join(THINKING_MODES)}; "
@@ -113,6 +118,7 @@ class Settings:
             temperature=number("STOCHASTICGPT_TEMPERATURE", cls.temperature, float),
             max_tokens=number("STOCHASTICGPT_MAX_TOKENS", cls.max_tokens, int),
             thinking=text("STOCHASTICGPT_THINKING", cls.thinking).lower(),
+            history_turns=number("STOCHASTICGPT_HISTORY_TURNS", cls.history_turns, int),
             logging=flag("STOCHASTICGPT_LOGGING", cls.logging),
             log_file=Path(text("STOCHASTICGPT_LOG_FILE", str(DEFAULT_LOG_FILE))),
         )

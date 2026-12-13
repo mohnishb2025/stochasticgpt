@@ -25,7 +25,7 @@ from .vectorstore import Hit
 
 log = logging.getLogger(__name__)
 
-OUTCOMES = ("answered", "no_context", "empty_reply", "error")
+OUTCOMES = ("answered", "no_context", "empty_reply", "interrupted", "error")
 
 
 def new_id() -> str:
@@ -61,6 +61,9 @@ class Interaction:
     answer: str = ""
     outcome: str = "answered"  # one of OUTCOMES
     error: str | None = None
+    search_query: str = ""  # what was searched: the question, or its standalone rewrite
+    history_turns: int = 0  # earlier turns sent with the question
+    rewrite_ms: int = 0
     retrieval_ms: int = 0
     answer_ms: int = 0
     id: str = field(default_factory=new_id)

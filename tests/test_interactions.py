@@ -114,10 +114,16 @@ def test_answer_marks_an_empty_reply(logged):
 
 def test_answer_marks_no_context(logged):
     class EmptyTutor:
-        def retrieve(self, question):
+        def recent(self, history):
             return []
 
-        def stream(self, question, hits):
+        def rewrite(self, question, history=None):
+            return question
+
+        def retrieve(self, question, search_query=None):
+            return []
+
+        def stream(self, question, hits, history=None, search_query=None):
             yield NO_CONTEXT_ANSWER
 
     _, hits, _, records = logged("anything", tutor=EmptyTutor())
@@ -128,7 +134,13 @@ def test_failures_are_recorded_with_their_message(settings, tmp_path):
     log = InteractionLog(tmp_path / "log.jsonl")
 
     class BrokenRetriever:
-        def retrieve(self, question):
+        def recent(self, history):
+            return []
+
+        def rewrite(self, question, history=None):
+            return question
+
+        def retrieve(self, question, search_query=None):
             raise Exception("[429] Too Many Requests")
 
     with pytest.raises(Exception, match="429"):
@@ -155,3 +167,18 @@ def test_log_lines_are_valid_json_with_unicode(tmp_path: Path):
     path = tmp_path / "log.jsonl"
     InteractionLog(path).write(make_interaction(question="What is λ in a Poisson process?"))
     assert json.loads(path.read_text(encoding="utf-8"))["question"].startswith("What is λ")
+
+
+def test_an_answer_cut_off_mid_stream_is_logged_as_interrupted(settings, tmp_path):
+    # Happens when the user reloads the page or asks again while an answer is still streaming:
+    # Streamlit stops consuming the generator and Python closes it.
+    embeddings = KeywordEmbeddings()
+    build_index(settings, embeddings=embeddings)
+    tutor = load_tutor(settings, embeddings=embeddings, llm=RecordingChatModel())
+    log = InteractionLog(tmp_path / "log.jsonl")
+    _, _, stream = answer(tutor, "Poisson?", settings, log, interface="web", session_id="s")
+    first = next(stream)
+    stream.close()
+    (record,) = log.read()
+    assert record["outcome"] == "interrupted"
+    assert record["answer"] == first

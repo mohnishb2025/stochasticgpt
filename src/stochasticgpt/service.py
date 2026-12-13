@@ -12,7 +12,7 @@ from . import providers
 from .config import Settings
 from .ingest import IngestResult, ingest_directory
 from .interactions import Interaction, InteractionLog, source_record
-from .tutor import EMPTY_REPLY_ANSWER, Tutor
+from .tutor import EMPTY_REPLY_ANSWER, Turn, Tutor
 from .vectorstore import Hit, VectorStore
 
 
@@ -65,6 +65,7 @@ def load_tutor(
         embeddings=embeddings or providers.make_embeddings(settings),
         llm=llm or providers.make_chat_model(settings),
         top_k=settings.top_k,
+        history_turns=settings.history_turns,
     )
 
 
@@ -85,12 +86,15 @@ def answer(
     *,
     interface: str,
     session_id: str,
+    history: list[Turn] | None = None,
 ) -> tuple[str, list[Hit], Iterator[str]]:
-    """Retrieve, then stream the answer; record the whole exchange in ``log``.
+    """Rewrite a follow-up, retrieve, then stream the answer; record it all in ``log``.
 
-    Returns ``(interaction_id, hits, stream)``. The record is written once the stream has been
-    consumed (or has failed), so it holds the full answer text and both timings. A failure while
-    retrieving is recorded too, then re-raised.
+    ``history`` is the conversation so far (oldest first); the tutor uses its last
+    ``history_turns`` turns. Returns ``(interaction_id, hits, stream)``. The record is written
+    once the stream has been consumed, has failed, or was abandoned, so it holds the answer
+    text and every timing. A failure while rewriting or retrieving is recorded too, then
+    re-raised.
     """
     record = Interaction(
         question=question,
@@ -100,10 +104,15 @@ def answer(
         embedding_model=settings.embedding_model,
         thinking=settings.thinking,
         top_k=settings.top_k,
+        search_query=question,
+        history_turns=len(tutor.recent(history)),
     )
     start = time.perf_counter()
     try:
-        hits = tutor.retrieve(question)
+        record.search_query = tutor.rewrite(question, history)
+        record.rewrite_ms = _ms(start)
+        start = time.perf_counter()
+        hits = tutor.retrieve(question, record.search_query)
     except Exception as exc:
         record.outcome, record.error, record.retrieval_ms = "error", str(exc)[:500], _ms(start)
         log.write(record)
@@ -115,9 +124,14 @@ def answer(
         parts: list[str] = []
         started = time.perf_counter()
         try:
-            for piece in tutor.stream(question, hits):
+            for piece in tutor.stream(question, hits, history):
                 parts.append(piece)
                 yield piece
+        except GeneratorExit:
+            # The consumer stopped reading before the end (page reloaded, new question asked
+            # while streaming): the answer in the log is only the part that was shown.
+            record.outcome = "interrupted"
+            raise
         except Exception as exc:
             record.outcome, record.error = "error", str(exc)[:500]
             raise

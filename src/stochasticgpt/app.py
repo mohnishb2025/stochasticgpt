@@ -15,7 +15,7 @@ from stochasticgpt.config import API_KEY_URL, ConfigError, Settings
 from stochasticgpt.ingest import find_pdfs
 from stochasticgpt.interactions import Feedback, InteractionLog, new_id
 from stochasticgpt.service import NoDocumentsError, build_index, load_tutor
-from stochasticgpt.tutor import Tutor
+from stochasticgpt.tutor import Turn, Tutor
 from stochasticgpt.vectorstore import StoreError, changed_sources, read_manifest
 
 load_dotenv(find_dotenv(usecwd=True))
@@ -33,6 +33,18 @@ def get_tutor(_settings: Settings, cache_key: str) -> Tutor:
 def get_log(path: str | None) -> InteractionLog:
     # One log object per server process, so its lock covers every browser session.
     return InteractionLog(None if path is None else Path(path))
+
+
+def conversation_turns(messages: list[dict]) -> list[Turn]:
+    """Completed question/answer pairs from the on-screen conversation, oldest first.
+
+    A question whose answer failed (no assistant message after it) is left out.
+    """
+    turns = []
+    for asked, replied in zip(messages, messages[1:], strict=False):
+        if asked["role"] == "user" and replied["role"] == "assistant":
+            turns.append(Turn(asked["content"], replied["content"]))
+    return turns
 
 
 _RATINGS = {0: "down", 1: "up"}  # st.feedback("thumbs") returns 0 for thumbs down, 1 for up
@@ -172,6 +184,7 @@ def main() -> None:
     if not question:
         return
 
+    history = conversation_turns(st.session_state.messages)
     st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
         st.markdown(question)
@@ -185,6 +198,7 @@ def main() -> None:
                 log,
                 interface="web",
                 session_id=st.session_state.session_id,
+                history=history,
             )
             answer = st.write_stream(stream)
         except StoreError as exc:

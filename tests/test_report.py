@@ -96,7 +96,7 @@ def test_answers_saying_material_was_missing_are_listed():
 
 
 def test_errors_are_listed_with_their_message():
-    section = build_report(RECORDS).split("Errors and empty replies")[1]
+    section = build_report(RECORDS).split("Errors, empty and interrupted replies")[1]
     assert "error: Derive M/M/1: [503] Service Unavailable" in section
 
 
@@ -120,3 +120,10 @@ def test_chapter_usage_and_chapters_never_retrieved():
 def test_an_empty_log_says_so():
     assert "empty" in build_report([])
     assert "empty" in build_report([feedback("x", "up")])
+
+
+def test_interrupted_answers_are_listed_with_errors():
+    records = [interaction("x", "what are markov chains?", outcome="interrupted", answer="# Wh")]
+    section = build_report(records).split("Errors, empty and interrupted replies")[1]
+    assert "1 question(s)" in section
+    assert "interrupted: what are markov chains?: answer cut off" in section

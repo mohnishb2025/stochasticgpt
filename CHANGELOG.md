@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0 (2026-12-13)
+
+Changes driven by the first real usage log (10 questions).
+
+### Added
+
+- **Follow-up questions in the web app.**
+  - The last `STOCHASTICGPT_HISTORY_TURNS` turns (default 3) are sent to the model.
+  - A follow-up that points back ("explain this process", "this chapter", short questions) is
+    rewritten into a standalone search query by one extra model call.
+  - The rewrite is used for searching only, and only chapters the user typed filter the search.
+  - Replaying the logged session against the real models: "explain this process to me like i
+    am a three year old" after a chapter 3 question went from unrelated excerpts (best score
+    0.22) to four chapter 3 excerpts (0.58). Standalone questions are left unchanged.
+- The log records `search_query`, `history_turns` and `rewrite_ms`; the report shows what
+  follow-ups were searched as.
+
+### Fixed
+
+- An answer cut off mid-stream (page reloaded) was logged as `answered`. It is now `interrupted`
+  and listed in the report.
+- Answers sometimes opened by copying the excerpt labels; the system prompt now says not to.
+
 ## 0.3.0 (2026-12-13)
 
 ### Fixed

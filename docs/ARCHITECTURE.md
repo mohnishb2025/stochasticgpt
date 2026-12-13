@@ -15,6 +15,9 @@ file formats are covered in [DATA_MODEL.md](DATA_MODEL.md).
 - Answers a question by retrieving the most similar chunks (only from the named chapter when the
   question names one) and asking a chat model to explain the answer step by step from those
   chunks only, citing them by number. The model also gets the list of indexed chapters.
+- Understands follow-up questions in the web app: earlier turns of the conversation are sent to
+  the model, and a follow-up such as "explain this process" is rewritten into a standalone
+  search query before retrieval.
 - Logs each question, what was retrieved, the answer and user feedback to a local file, and
   summarises that log with `stochasticgpt report`.
 - Offers two front ends over the same code: a Streamlit web app and a command line tool.
@@ -24,7 +27,9 @@ file formats are covered in [DATA_MODEL.md](DATA_MODEL.md).
 - No user accounts, authentication, or multi-tenant separation. It is a local, single-user app.
 - No database server of any kind. Persistent state is three index files and one log file (see
   DATA_MODEL.md).
-- No conversation memory in the prompt: each question is answered independently.
+- No long-term memory. The web app remembers only the current browser session's conversation
+  (lost on reload), and sends at most the last `STOCHASTICGPT_HISTORY_TURNS` turns (default 3);
+  `stochasticgpt ask` answers one question.
 - No OCR. Image-only PDF pages are skipped.
 - No reranking, hybrid keyword search, or query rewriting. Retrieval is one vector search.
 - No incremental indexing. Changing the PDFs means rebuilding the whole index.
@@ -233,11 +238,16 @@ sequenceDiagram
     participant E as NVIDIA embeddings
     participant C as NVIDIA chat model
 
-    U->>FE: question
-    FE->>T: service.answer() → retrieve(question)
+    U->>FE: question (+ earlier turns in the web app)
+    FE->>T: service.answer() → rewrite(question, history)
+    opt follow-up (history and needs_rewrite)
+        T->>C: invoke(REWRITE_PROMPT + conversation + question)
+        C-->>T: <query>standalone question</query>
+    end
+    FE->>T: retrieve(question, search_query)
     T->>T: mentioned_chapters(question): "chapter 8" → {8}
-    T->>V: search(question, embeddings, top_k, chapters)
-    V->>E: embed_query(question)
+    T->>V: search(search_query, embeddings, top_k, chapters)
+    V->>E: embed_query(search_query)
     E-->>V: query vector
     V->>V: L2-normalise, IndexFlatIP.search, keep named chapters
     V-->>T: list[Hit] (best first)
@@ -246,7 +256,7 @@ sequenceDiagram
     alt no hits
         T-->>FE: NO_CONTEXT_ANSWER (chat model not called)
     else
-        T->>C: stream([SystemMessage(rules + contents list), HumanMessage(numbered excerpts + question)])
+        T->>C: stream([SystemMessage(rules + contents), earlier turns, HumanMessage(excerpts + question)])
         loop tokens
             C-->>T: chunk
             T-->>FE: text (written to terminal / st.write_stream)
@@ -273,7 +283,9 @@ model to answer only from the excerpts, to say so when they are insufficient, to
 step for a college student, to write LaTeX, to cite excerpts by number only, and to answer
 questions about available chapters from the contents list (`contents_list`) appended to the
 system message. With that list, "What chapters do you have?" is answered with all 11 chapters
-and the appendix. Numbers replaced file-name labels after a small test: with
+and the appendix. It also tells the model not to list the excerpts or repeat their labels, since
+the app shows sources itself: in a browser test both answers opened with a copy of the excerpt
+labels, and after this rule none of four test answers did. Numbers replaced file-name labels after a small test: with
 file-name labels the model cited a file that was not among the excerpts and a page that had not
 been retrieved; with numbers, the same kind of questions produced only numbers that existed. The
 front ends print the same numbering next to each source. Citation is an instruction, not an
@@ -283,10 +295,46 @@ enforced check: the model can still omit citations.
 generator to `st.write_stream`. `_text` keeps only text parts when a model returns structured
 content blocks.
 
-**Logging.** Both front ends call `service.answer`, which wraps retrieval and the stream: it
-times both, classifies the outcome (`answered`, `no_context`, `empty_reply`, `error`), and writes
-one `Interaction` record when the stream finishes or fails (a retrieval failure is recorded too,
-then re-raised). In the web app, `feedback_controls` shows `st.feedback` thumbs under each answer
+**Follow-up questions.** Search only sees the words of the question, so in the first logged
+session four of ten questions failed because they pointed back to earlier turns ("what are
+different aspects of this chapter?", "explain this process to me like i am a three year old").
+`service.answer` now passes the conversation (`Turn` objects, from `conversation_turns` in the
+web app) to the tutor:
+
+1. `Tutor.rewrite` decides whether the question depends on the conversation (`needs_rewrite`:
+   four words or fewer, or a word that points back such as "this", "that", "it", "last",
+   including swapped-letter typos like "thsi"). If so, one extra model call with `REWRITE_PROMPT`
+   (rules plus four worked examples) and the last `history_turns` turns returns a standalone
+   query in `<query>` tags. A reply without tags, an empty or overly long one, or one that just
+   repeats an earlier question is discarded and the original question is searched.
+2. The rewrite is used only for searching. Chapters filter the search only when the user typed
+   them, and the answer model sees the earlier turns and the original question, not the rewrite.
+   A wrong rewrite can therefore cost a worse set of excerpts, but cannot change what the
+   question is taken to mean.
+
+These rules came from replaying the logged session against the real models. Earlier versions
+rewrote every follow-up, took the filter chapter from the rewrite, and showed the rewrite to the
+model. Between them they turned the standalone "go into detail of chapter 3" into the previous
+question about chapter 11, answered two meta-questions instead of rewriting them, and read
+"that last chapter" as "chapter 8". Final replay, best-excerpt chapters for each logged follow-up:
+
+| Logged question | Before | After |
+|---|---|---|
+| "what are differentr aspects of thsi chapter?" (after chapter 11) | chapters 4, 1, 7, 5 (0.28) | chapter 11 ×4 (0.49) |
+| "explain this process to me like i am a three yesr old?" (after chapter 3) | chapters 2, 11, 1, appendix (0.22) | chapter 3 ×4 (0.58) |
+| "sorry of chapter 11?" | chapter 11 ×4 (0.30) | chapter 11 ×4 (0.48) |
+| "go into detail of chapter 3??" | chapter 3 ×4 (0.28) | unchanged, not rewritten |
+| "what is that last chapter you have for the textbook?" | mixed (answered from the contents list) | rewritten to "What is the last chapter of the textbook?" |
+
+A rewrite took 0.7-1.8 seconds in these runs.
+
+**Logging.** Both front ends call `service.answer`, which wraps rewriting, retrieval and the
+stream: it times each, classifies the outcome (`answered`, `no_context`, `empty_reply`,
+`interrupted` when the stream was abandoned, `error`), records the search query and how many
+earlier turns were sent, and writes one `Interaction` record when the stream finishes, fails or
+is abandoned (a rewrite or retrieval failure is recorded too, then re-raised). `interrupted` was
+added after a logged answer was saved as only "# What Are Markov Ch" yet counted as answered:
+the page had been reloaded mid-answer. In the web app, `feedback_controls` shows `st.feedback` thumbs under each answer
 and, after a thumbs down, a comment box; each change writes a `Feedback` record. Logging is local,
 on by default, and controlled by `STOCHASTICGPT_LOGGING` / `STOCHASTICGPT_LOG_FILE`.
 
@@ -294,8 +342,10 @@ on by default, and controlled by `STOCHASTICGPT_LOGGING` / `STOCHASTICGPT_LOG_FI
 (question count, sessions, outcomes, median and 90th-percentile response time); thumbs-down
 answers with comments; questions whose best excerpt scored below `--weak-score` (default 0.25,
 chosen from the scores observed in section 11); answers whose wording says the material was
-missing (a regular expression, so it is labelled as a heuristic); errors and empty replies; and
-which chapter supplied the best excerpt, plus chapters never retrieved.
+missing (a regular expression, so it is labelled as a heuristic); errors, empty and interrupted
+replies; and which chapter supplied the best excerpt, plus chapters never retrieved. Listed
+follow-ups show what they were searched as, and the overview counts questions asked with
+earlier turns and how many were rewritten.
 
 ## 8. Error handling
 
@@ -329,6 +379,7 @@ A test checks this (`test_programming_errors_are_not_disguised_as_api_errors`).
 | Layer | How | Files |
 |---|---|---|
 | Unit | Settings parsing and validation; page extraction and chunking; vector store build/save/load/search, file schemas, mismatch and staleness checks; prompt construction; error classification. | `tests/test_config.py`, `test_ingest.py`, `test_vectorstore.py`, `test_tutor.py`, `test_providers.py` |
+| Follow-ups | `needs_rewrite`, rewrite prompt and reply cleaning (tags, rejects), history window, earlier turns in the prompt, rewrite used for search only, typed chapters only filter, logging of search query and history, web app follow-up end to end. | `tests/test_followups.py`, `tests/test_app.py` |
 | Chapters | Chapter detection (textbook-style title pages, appendix and fallbacks), chapter fields on files and chunks, headings in embedded text, v1 index rejection, chapter references in questions, chapter-filtered retrieval, contents list in the prompt. | `tests/test_chapters.py` |
 | Log and report | Log round trip, disabled log, malformed lines, write failures; `service.answer` outcomes (answered, empty reply, no context, errors in retrieval and streaming); every report section. | `tests/test_interactions.py`, `tests/test_report.py` |
 | CLI end to end | `main([...])` with fake models: ingest then ask (logged), report, logging off, doctor, error exits, `ui` argument pass-through. | `tests/test_cli.py` |
@@ -348,6 +399,8 @@ HTTP(S) traffic pointed at a closed local port and passed.
 | Index size | `index.faiss` 15.0 MB, `chunks.jsonl` 1.8 MB | real ingest |
 | Ingest time | about 75 s (text extraction + embedding calls) | real ingest, one laptop |
 | Answer time (CLI) | about 11 s per answer for step-by-step answers | two real questions |
+| Answer time (web app, real use) | median 4.4 s, 90th percentile 14.1 s | first 10 logged questions |
+| Follow-up rewrite | 0.7-1.8 s extra per rewritten question | replay of the logged session |
 | Search cost | `num_chunks × dimension` multiply-adds per question (about 3.8 million here) | `IndexFlatIP` |
 | Memory | about `num_chunks × dimension × 4` bytes for vectors (about 15 MB here) | `IndexFlatIP` |
 | Retrieval scores (best excerpt) | specific questions with the right passage about 0.28-0.63; short "explain chapter 8" questions 0.24-0.32 even when right; off-target retrievals seen while debugging 0.13-0.23 | real questions, `nvidia/nemotron-3.5-embed-1b` |
@@ -384,7 +437,7 @@ beyond that an approximate index (FAISS IVF or HNSW) would be the next step.
 | Full rebuild on change | Incremental add/remove | Simple, always consistent. | Re-embeds everything (about 75 s for the textbook). |
 | Chapter heading in the embedded text, plus a filter for named chapters | Heading only; filter only; separate chapter classifier | Heading helps every question about a chapter's topic; the filter makes explicit "chapter N" questions exact. Both measured (section 6). | Index format changed (v2), so old indexes must be rebuilt; the filter ranks every vector. |
 | Local JSON Lines log | A database; a hosted analytics service | No server, readable with any tool, nothing leaves the machine. | One file grows without limit; no multi-machine aggregation. |
-| Single-turn questions | Conversation memory | Retrieval quality: follow-ups like "why?" retrieve poorly without query rewriting. | No follow-up context. |
+| Rewrite follow-ups for search only, gated by `needs_rewrite` | Send history without rewriting; rewrite every question; use the rewrite in the prompt and chapter filter | Measured on the logged session (section 7): fixes the follow-ups without touching standalone questions, and a bad rewrite cannot change the answer's reading of the question. | One extra model call (about 1 s) per follow-up; the gate is a word list and can miss a follow-up. |
 
 ## 14. Known limitations and what to revisit
 
@@ -395,8 +448,11 @@ beyond that an approximate index (FAISS IVF or HNSW) would be the next step.
 - **Citations are requested, not verified.** A post-check that every `[n]` exists, or a
   structured-output answer format, would make them reliable.
 - **No reranking.** A reranker over the top 20 vector hits would likely improve precision.
-- **No conversation memory.** Adding it needs query rewriting so follow-up questions retrieve the
-  right passages.
+- **Follow-up handling is heuristic.** `needs_rewrite` is a word list (plus swapped-letter
+  typos), so a follow-up phrased without any pointing word ("now the continuous version")
+  longer than four words is searched as typed. Conversation memory lasts only for the browser
+  session, and earlier answers' citation numbers refer to excerpts that are no longer shown to
+  the model.
 - **Rebuilds are all-or-nothing.** File hashes are already in the manifest, so incremental
   updates could be added.
 - **Model churn.** Defaults will age; `doctor --live` detects it, but the defaults need updating

@@ -59,6 +59,19 @@ def _short(text: str, width: int = 90) -> str:
     return textwrap.shorten(" ".join(text.split()), width=width, placeholder=" ...")
 
 
+def _rewritten(record: dict) -> bool:
+    query = record.get("search_query") or ""
+    return bool(query) and query.strip() != record["question"].strip()
+
+
+def _asked(record: dict, width: int = 90) -> str:
+    """The question, plus what it was searched as when a follow-up was rewritten."""
+    text = _short(record["question"], width)
+    if _rewritten(record):
+        text += f"  (searched as: {_short(record['search_query'], width)})"
+    return text
+
+
 def build_report(
     records: list[dict],
     *,
@@ -90,6 +103,12 @@ def build_report(
         f"{stamps[0][:10]} to {stamps[-1][:10]}"
     )
     out.append("Outcomes: " + ", ".join(f"{k} {outcomes[k]}" for k in sorted(outcomes)))
+    followups = [r for r in interactions if r.get("history_turns")]
+    if followups:
+        out.append(
+            f"{len(followups)} asked with earlier turns as context; "
+            f"{sum(_rewritten(r) for r in followups)} rewritten for search"
+        )
     if len(totals) >= 2:
         p90 = statistics.quantiles(totals, n=10)[-1]
         out.append(
@@ -105,7 +124,7 @@ def build_report(
     by_id = {r["id"]: r for r in interactions}
     downs = [(by_id[i], f) for i, f in rated.items() if f["rating"] == "down" and i in by_id]
     for record, f in downs[-limit:]:
-        out.append(f"  - {_short(record['question'])}")
+        out.append(f"  - {_asked(record)}")
         out.append(f"      top source: {_where(_top(record))}")
         if f["comment"]:
             out.append(f"      comment: {_short(f['comment'])}")
@@ -121,7 +140,7 @@ def build_report(
         "it: check whether the course covers the topic."
     )
     for r in weak[:limit]:
-        out.append(f"  {_top(r)['score']:.2f}  {_short(r['question'])}  [{_where(_top(r))}]")
+        out.append(f"  {_top(r)['score']:.2f}  {_asked(r)}  [{_where(_top(r))}]")
 
     # Answers that said the excerpts were not enough
     not_found = [
@@ -132,14 +151,20 @@ def build_report(
     section("Answers saying the material was missing (detected by wording, may be incomplete)")
     out.append(f"{len(not_found)} answer(s)")
     for r in not_found[-limit:]:
-        out.append(f"  - {_short(r['question'])}  [{_where(_top(r))}]")
+        out.append(f"  - {_asked(r)}  [{_where(_top(r))}]")
 
-    # Errors and empty replies
-    problems = [r for r in interactions if r.get("outcome") in ("error", "empty_reply")]
-    section("Errors and empty replies")
+    # Errors, empty and interrupted replies
+    problems = [
+        r for r in interactions if r.get("outcome") in ("error", "empty_reply", "interrupted")
+    ]
+    section("Errors, empty and interrupted replies")
     out.append(f"{len(problems)} question(s)")
+    details = {
+        "empty_reply": "model returned no text",
+        "interrupted": "answer cut off before it finished (page reloaded or left?)",
+    }
     for r in problems[-limit:]:
-        detail = r.get("error") or "model returned no text"
+        detail = r.get("error") or details.get(r.get("outcome"), "")
         out.append(f"  - {r.get('outcome')}: {_short(r['question'], 60)}: {_short(detail, 80)}")
 
     # Chapter usage

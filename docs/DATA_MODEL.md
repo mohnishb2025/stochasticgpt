@@ -28,6 +28,7 @@ classDiagram
       temperature: float
       max_tokens: int
       thinking: str
+      history_turns: int
       logging: bool
       log_file: Path
     }
@@ -76,6 +77,11 @@ classDiagram
       question: str
       text: str
       sources: list~Hit~
+      search_query: str
+    }
+    class Turn {
+      question: str
+      answer: str
     }
     class Interaction {
       id: str
@@ -87,6 +93,9 @@ classDiagram
       answer: str
       outcome: str
       error: str | None
+      search_query: str
+      history_turns: int
+      rewrite_ms: int
       retrieval_ms: int
       answer_ms: int
     }
@@ -103,6 +112,7 @@ classDiagram
     Chunk --> Hit : VectorStore.search()
     Hit --> Answer : Tutor.ask()
     Hit --> Interaction : service.answer()
+    Turn --> Answer : Tutor.ask(question, history)
     Interaction --> Feedback : interaction_id
 ```
 
@@ -115,7 +125,8 @@ classDiagram
 | `IngestResult` | `src/stochasticgpt/ingest.py` | `ingest_directory()` | Output of reading a folder: the chunks, the files used, and `(file, reason)` pairs for files that were skipped. |
 | `Manifest` | `src/stochasticgpt/vectorstore.py` | `VectorStore.build()` | Describes how an index was built. Serialised as `manifest.json`. |
 | `Hit` | `src/stochasticgpt/vectorstore.py` | `VectorStore.search()` | A retrieved chunk and its cosine similarity to the question (range -1 to 1, higher is closer). |
-| `Answer` | `src/stochasticgpt/tutor.py` | `Tutor.ask()` | The question, the full answer text, and the hits the answer was generated from. |
+| `Answer` | `src/stochasticgpt/tutor.py` | `Tutor.ask()` | The question, the full answer text, the hits the answer was generated from, and `search_query` (the question, or its standalone rewrite for a follow-up). |
+| `Turn` | `src/stochasticgpt/tutor.py` | `conversation_turns()` in `app.py` | One earlier question and its answer. A list of them, oldest first, is the conversation history passed to `service.answer()` and `Tutor`. |
 | `Interaction` | `src/stochasticgpt/interactions.py` | `service.answer()` | One logged question. See [Interaction log](#interaction-log). |
 | `Feedback` | `src/stochasticgpt/interactions.py` | the web app's feedback buttons | A rating and optional comment on a logged question. |
 
@@ -250,16 +261,33 @@ and re-embeds every PDF.
 
 ## Data sent to the model API
 
-Two kinds of request go to NVIDIA's OpenAI-compatible API at `https://integrate.api.nvidia.com/v1`
+Requests go to NVIDIA's OpenAI-compatible API at `https://integrate.api.nvidia.com/v1`
 (`NVIDIA_BASE_URL` in `config.py`), through the `langchain-nvidia-ai-endpoints` clients built in
 `src/stochasticgpt/providers.py`:
+
+Three kinds of request are made:
 
 1. **Embeddings.** `embed_documents()` during ingest (heading plus chunk text, 64 chunks per call from
    `VectorStore.build()`, which the client may split further) and `embed_query()` for each
    question. The client marks the two with `input_type` `"passage"` and `"query"`. `truncate="END"`
    is set so an over-long input is cut instead of failing the request.
-2. **Chat.** One streamed request per question, made of two messages built by `build_messages()`
-   in `src/stochasticgpt/tutor.py`:
+2. **Follow-up rewrite.** Only for a question asked with earlier turns that `needs_rewrite()`
+   flags: one non-streamed chat request built by `rewrite_messages()`, a system message
+   (`REWRITE_PROMPT`: rules and four worked examples) and a user message:
+
+   ```
+   Conversation:
+   Student: <earlier question>
+   Tutor: <earlier answer, whitespace collapsed, first 600 characters>
+   ...
+   Latest message: <the question>
+   ```
+
+   The reply must contain the standalone query in `<query></query>` tags.
+3. **Chat.** One streamed request per question, built by `build_messages()` in
+   `src/stochasticgpt/tutor.py`: the system message, then each earlier turn as a user message
+   and an assistant message (answers cut to 1,500 characters), then the user message with the
+   excerpts and the question:
 
    - **System message:** `SYSTEM_PROMPT`, the tutoring rules (answer only from the excerpts, explain
      step by step for a college student, LaTeX math, cite excerpts by number, answer "which
@@ -273,6 +301,7 @@ Two kinds of request go to NVIDIA's OpenAI-compatible API at `https://integrate.
      - Chapter 11: Simulation
      - Appendix
      ```
+   - **Earlier turns** (web app follow-ups only): question, answer, question, answer, ...
    - **User message:** (a label falls back to the file name when a chunk has no heading)
 
      ```
@@ -292,7 +321,9 @@ Two kinds of request go to NVIDIA's OpenAI-compatible API at `https://integrate.
    (`STOCHASTICGPT_MAX_TOKENS`), and, unless `STOCHASTICGPT_THINKING=default`,
    `chat_template_kwargs: {"enable_thinking": <bool>}`.
 
-Earlier questions in the conversation are not sent: each question is answered on its own.
+Earlier turns are sent only by the web app, which keeps the conversation of the current browser
+session; at most `STOCHASTICGPT_HISTORY_TURNS` turns (default 3) are used, and 0 turns history
+off. The rewritten query is used for searching only and is not part of this request.
 
 ## Configuration
 
@@ -312,6 +343,7 @@ keep the default. Invalid values raise `ConfigError` naming the variable.
 | `STOCHASTICGPT_TEMPERATURE` | `temperature` | float | `0.2` | 0.0 to 1.0 |
 | `STOCHASTICGPT_MAX_TOKENS` | `max_tokens` | int | `2048` | ≥ 1 |
 | `STOCHASTICGPT_THINKING` | `thinking` | str | `off` | `off`, `on` or `default` (case-insensitive) |
+| `STOCHASTICGPT_HISTORY_TURNS` | `history_turns` | int | `3` | 0 to 10; 0 disables history and rewriting |
 | `STOCHASTICGPT_LOGGING` | `logging` | bool | `on` | `on`/`off`, `true`/`false`, `yes`/`no`, `1`/`0` |
 | `STOCHASTICGPT_LOG_FILE` | `log_file` | Path | `logs/interactions.jsonl` | |
 
@@ -358,9 +390,11 @@ streaming (or failed). Used by both the CLI (`ask`) and the web app.
 | `top_k` | integer | Excerpts requested. |
 | `sources` | array | One `{"rank", "source", "chapter", "title", "page", "score"}` object per retrieved excerpt, best first (`source_record()`). The excerpt text is not copied; `source` and `page` locate it. |
 | `answer` | string | The full answer text as streamed. |
-| `outcome` | string | `"answered"`, `"no_context"` (nothing retrieved), `"empty_reply"` (the model produced no text), or `"error"`. |
+| `outcome` | string | `"answered"`, `"no_context"` (nothing retrieved), `"empty_reply"` (the model produced no text), `"interrupted"` (the answer stopped streaming before the end, e.g. the page was reloaded; `answer` holds the part shown), or `"error"`. |
 | `error` | string or null | First 500 characters of the error message when `outcome` is `"error"`. |
-| `retrieval_ms`, `answer_ms` | integer | Time spent retrieving and generating, in milliseconds. |
+| `search_query` | string | What was searched: the question itself, or its standalone rewrite for a follow-up. |
+| `history_turns` | integer | Earlier turns sent with the question (0 for a first question or the CLI). |
+| `rewrite_ms`, `retrieval_ms`, `answer_ms` | integer | Time spent rewriting (0 when not rewritten), retrieving and generating, in milliseconds. |
 
 **`"feedback"`**: written by the web app when a thumbs button or the comment box changes.
 

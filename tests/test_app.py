@@ -90,3 +90,26 @@ def test_questions_and_feedback_are_logged(app, project_env):
     feedback = [r for r in records if r["type"] == "feedback"]
     assert feedback[0] == {**feedback[0], "interaction_id": interaction["id"], "rating": "down"}
     assert feedback[-1]["comment"] == "Too short, no derivation"
+
+
+def test_a_follow_up_in_the_web_app_gets_the_conversation(app, fake_models, project_env):
+    import json
+
+    _, chat = fake_models
+    app.run()
+    app.sidebar.button[0].click().run()
+    app.chat_input[0].set_value("go into detail of chapter 4").run()
+    chat.invoke_replies = ["<query>Explain recurrent states of Markov chains (chapter 4)</query>"]
+    app.chat_input[0].set_value("explain this like i am three").run()
+    assert not app.exception
+
+    rewrite_call = chat.calls[1]  # call 0 answered the first question
+    assert "Student: go into detail of chapter 4" in rewrite_call[1].content
+    answer_call = chat.calls[2]
+    assert answer_call[1].content == "go into detail of chapter 4"
+
+    lines = (project_env / "logs" / "interactions.jsonl").read_text(encoding="utf-8")
+    first, second = [json.loads(line) for line in lines.splitlines()]
+    assert first["history_turns"] == 0 and first["search_query"] == first["question"]
+    assert second["history_turns"] == 1
+    assert second["search_query"] == "Explain recurrent states of Markov chains (chapter 4)"

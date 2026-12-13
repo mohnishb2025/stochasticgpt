@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from .ingest import SourceFile, document_order
 from .vectorstore import Hit, VectorStore
@@ -26,10 +26,101 @@ a one-line summary.
 - Write math in LaTeX: $...$ inline and $$...$$ for display equations.
 - Each excerpt starts with its number in square brackets, then its chapter and PDF page. Cite \
 the excerpts you rely on by number only, for example [1] or [2][3]. Never cite a number that \
-does not appear in the excerpts.
+does not appear in the excerpts. Do not list the excerpts or repeat their labels: the app shows \
+the sources under your answer.
 - The excerpts are only the passages retrieved for this question, not the whole course. When \
 asked which chapters or topics are available, answer from the list of course material below.
+- Earlier messages, if any, are the conversation so far. Use them to understand follow-up \
+questions, but take course facts only from the excerpts in the latest message.
 """
+
+REWRITE_PROMPT = """\
+You rewrite a student's latest message into a standalone search query for a stochastic \
+processes textbook, using the conversation for context.
+
+Rules:
+- Replace words that point back to the conversation ("this", "that", "it", "this chapter", "the \
+last one") with the topic or chapter they refer to. Usually that is the topic of the most recent \
+exchange.
+- Keep what the student asked for, for example "explain like I am five" or "give an example".
+- Do not answer the question and do not describe the conversation.
+- Output only the rewritten query, wrapped in <query></query>.
+
+Examples:
+
+Conversation:
+Student: go into detail of chapter 3
+Tutor: Chapter 3 covers conditional probability and conditional expectation ...
+Latest message: explain this process to me like I am five
+Output: <query>Explain conditional probability and conditional expectation (chapter 3) like I \
+am five</query>
+
+Conversation:
+Student: what is the last chapter?
+Tutor: Chapter 11: Simulation
+Latest message: what are different aspects of this chapter?
+Output: <query>What are the different topics of chapter 11, Simulation?</query>
+
+Conversation:
+Student: what are Markov chains?
+Tutor: A Markov chain is a stochastic process ...
+Latest message: and what about it in continuous time?
+Output: <query>What are continuous-time Markov chains?</query>
+
+Conversation:
+Student: what is in chapter 8?
+Tutor: Chapter 8 covers queueing theory ...
+Latest message: what is that last chapter you have for the textbook?
+Output: <query>What is the last chapter of the textbook?</query>
+"""
+
+# Words that point back to earlier messages. Questions without any (and longer than a few words)
+# are searched as typed: rewriting them can only make things worse, as seen when a standalone
+# "go into detail of chapter 3" was rewritten into the previous question about chapter 11.
+_REFERS_BACK = re.compile(
+    r"\b(this|that|these|those|it|its|they|them|their|he|she|above|previous|earlier|last|"
+    r"again|more|same|also|another|else|other|former|latter)\b",
+    re.IGNORECASE,
+)
+_SHORT_QUESTION_WORDS = 4
+# Swapped-letter typos of the longer reference words ("thsi", "taht") count too: one of the real
+# logged follow-ups was "what are differentr aspects of thsi chapter?".
+_REFERS_BACK_LETTERS = {
+    "".join(sorted(word))
+    for word in [
+        "this",
+        "that",
+        "these",
+        "those",
+        "their",
+        "above",
+        "previous",
+        "earlier",
+        "last",
+        "again",
+        "more",
+        "same",
+        "also",
+        "another",
+        "else",
+        "other",
+        "former",
+        "latter",
+    ]
+}
+
+
+def needs_rewrite(question: str) -> bool:
+    """True when a question probably depends on the conversation."""
+    words = re.findall(r"[\w']+", question.lower())
+    if len(words) <= _SHORT_QUESTION_WORDS or _REFERS_BACK.search(question):
+        return True
+    return any(len(w) >= 4 and "".join(sorted(w)) in _REFERS_BACK_LETTERS for w in words)
+
+
+HISTORY_ANSWER_CHARS = 1500  # of each earlier answer sent with a follow-up question
+REWRITE_ANSWER_CHARS = 600  # of each earlier answer shown to the rewriter
+MAX_REWRITE_CHARS = 300  # a longer "rewrite" is treated as a failed rewrite
 
 EMPTY_REPLY_ANSWER = (
     "The model returned no answer text. Reasoning models can spend the whole token budget "
@@ -71,15 +162,79 @@ def contents_list(documents: list[SourceFile]) -> str:
     return "\n".join(f"- {d.heading or d.file}" for d in sorted(documents, key=document_order))
 
 
-def build_messages(question: str, hits: list[Hit], contents: str = "") -> list[BaseMessage]:
+@dataclass(frozen=True)
+class Turn:
+    """One earlier exchange of the conversation."""
+
+    question: str
+    answer: str
+
+
+def _truncate(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit].rstrip() + " ..."
+
+
+def build_messages(
+    question: str,
+    hits: list[Hit],
+    contents: str = "",
+    history: list[Turn] | None = None,
+) -> list[BaseMessage]:
+    """System rules (+ contents list), earlier turns, then the excerpts and the question.
+
+    A follow-up's search rewrite is not shown here: the model reads the earlier turns itself,
+    so a wrong rewrite can only affect which excerpts were found, not how the question is read.
+    """
     system = SYSTEM_PROMPT
     if contents:
         system += f"\nCourse material in the index:\n{contents}\n"
+    messages: list[BaseMessage] = [SystemMessage(content=system)]
+    for turn in history or []:
+        messages.append(HumanMessage(content=turn.question))
+        messages.append(AIMessage(content=_truncate(turn.answer, HISTORY_ANSWER_CHARS)))
     excerpts = "\n\n".join(
         f"{source_label(n, h)}\n{h.chunk.text}" for n, h in enumerate(hits, start=1)
     )
     user = f"Course excerpts:\n<excerpts>\n{excerpts}\n</excerpts>\n\nQuestion: {question}"
-    return [SystemMessage(content=system), HumanMessage(content=user)]
+    messages.append(HumanMessage(content=user))
+    return messages
+
+
+def rewrite_messages(question: str, history: list[Turn]) -> list[BaseMessage]:
+    conversation = "\n".join(
+        f"Student: {t.question}\n"
+        f"Tutor: {_truncate(' '.join(t.answer.split()), REWRITE_ANSWER_CHARS)}"
+        for t in history
+    )
+    return [
+        SystemMessage(content=REWRITE_PROMPT),
+        HumanMessage(content=f"Conversation:\n{conversation}\nLatest message: {question}"),
+    ]
+
+
+_QUERY_TAG = re.compile(r"<query>(.*?)</query>", re.IGNORECASE | re.DOTALL)
+
+
+def _normalise_text(text: str) -> str:
+    return " ".join(re.findall(r"[\w']+", text.lower()))
+
+
+def _clean_rewrite(reply: str, question: str, history: list[Turn] | None = None) -> str:
+    """The query inside <query> tags, or the original question when the reply is unusable.
+
+    Rejected: no tags (the model answered or explained instead), an empty or overly long query,
+    and a query that just repeats an earlier question of the conversation.
+    """
+    match = _QUERY_TAG.search(reply)
+    if not match:
+        return question
+    text = " ".join(match.group(1).split()).strip("\"'“”` ")
+    if not 0 < len(text) <= MAX_REWRITE_CHARS:
+        return question
+    earlier = {_normalise_text(t.question) for t in history or []}
+    if _normalise_text(text) in earlier - {_normalise_text(question)}:
+        return question
+    return text
 
 
 def _text(content: object) -> str:
@@ -100,6 +255,7 @@ class Answer:
     question: str
     text: str
     sources: list[Hit] = field(default_factory=list)
+    search_query: str = ""  # what was searched: the question, or its standalone rewrite
 
 
 class Tutor:
@@ -109,27 +265,60 @@ class Tutor:
         embeddings: Embeddings,
         llm: BaseChatModel,
         top_k: int = 4,
+        history_turns: int = 0,
     ) -> None:
         self.store = store
         self.embeddings = embeddings
         self.llm = llm
         self.top_k = top_k
+        self.history_turns = history_turns
         self.contents = contents_list(store.manifest.documents) if store is not None else ""
 
-    def retrieve(self, question: str) -> list[Hit]:
-        """The ``top_k`` closest chunks. A question that names chapters ("explain chapter 8")
-        only searches those chapters, because the chapter number alone carries too little
-        meaning for the embedding to find the right pages reliably."""
-        chapters = mentioned_chapters(question, self.store.chapters)
-        return self.store.search(question, self.embeddings, self.top_k, chapters or None)
+    def recent(self, history: list[Turn] | None) -> list[Turn]:
+        """The last ``history_turns`` turns of ``history`` (none when history is off)."""
+        if not history or self.history_turns <= 0:
+            return []
+        return list(history[-self.history_turns :])
 
-    def stream(self, question: str, hits: list[Hit]) -> Iterator[str]:
+    def rewrite(self, question: str, history: list[Turn] | None = None) -> str:
+        """A standalone version of a follow-up question, for searching.
+
+        Search only sees the words of the question, so "explain this process" after a question
+        about chapter 3 finds nothing useful. One extra model call rewrites it using the recent
+        conversation. Without history, or when the question does not point back to it
+        (:func:`needs_rewrite`), the question is returned unchanged and no call is made.
+        """
+        recent = self.recent(history)
+        if not recent or not needs_rewrite(question):
+            return question
+        reply = self.llm.invoke(rewrite_messages(question, recent))
+        return _clean_rewrite(_text(reply.content), question, recent)
+
+    def retrieve(self, question: str, search_query: str | None = None) -> list[Hit]:
+        """The ``top_k`` chunks closest to ``search_query`` (default: the question).
+
+        Chapters the user named in the question ("explain chapter 8") limit the search to those
+        chapters, because a chapter number alone carries too little meaning for the embedding to
+        find the right pages reliably. Chapters that appear only in a rewrite do not filter: a
+        wrong rewrite must not be able to lock the search into the wrong chapter.
+        """
+        query = search_query or question
+        chapters = mentioned_chapters(question, self.store.chapters)
+        return self.store.search(query, self.embeddings, self.top_k, chapters or None)
+
+    def stream(
+        self,
+        question: str,
+        hits: list[Hit],
+        history: list[Turn] | None = None,
+    ) -> Iterator[str]:
         """Yield the answer text as the model generates it."""
         if not hits:
             yield NO_CONTEXT_ANSWER
             return
         produced = False
-        for chunk in self.llm.stream(build_messages(question, hits, self.contents)):
+        messages = build_messages(question, hits, self.contents, self.recent(history))
+        for chunk in self.llm.stream(messages):
             text = _text(chunk.content)
             if text:
                 produced = True
@@ -137,9 +326,11 @@ class Tutor:
         if not produced:
             yield EMPTY_REPLY_ANSWER
 
-    def ask(self, question: str) -> Answer:
+    def ask(self, question: str, history: list[Turn] | None = None) -> Answer:
         question = question.strip()
         if not question:
             raise ValueError("Question is empty.")
-        hits = self.retrieve(question)
-        return Answer(question=question, text="".join(self.stream(question, hits)), sources=hits)
+        search_query = self.rewrite(question, history)
+        hits = self.retrieve(question, search_query)
+        text = "".join(self.stream(question, hits, history))
+        return Answer(question=question, text=text, sources=hits, search_query=search_query)

@@ -90,6 +90,8 @@ class RecordingChatModel(BaseChatModel):
 
     reply: str = "A Poisson process counts events. [1]"
     calls: list[list[BaseMessage]] = Field(default_factory=list)
+    # Replies for non-streaming calls (the follow-up rewrite), used in order; then `reply`.
+    invoke_replies: list[str] = Field(default_factory=list)
 
     @property
     def _llm_type(self) -> str:
@@ -97,7 +99,8 @@ class RecordingChatModel(BaseChatModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         self.calls.append(list(messages))
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.reply))])
+        text = self.invoke_replies.pop(0) if self.invoke_replies else self.reply
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
 
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
         self.calls.append(list(messages))
