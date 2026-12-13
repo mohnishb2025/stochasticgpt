@@ -1,4 +1,4 @@
-"""Command line interface: ``stochasticgpt ingest | ask | doctor | ui``."""
+"""Command line interface: ``stochasticgpt ingest | ask | doctor | report | ui``."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ from dotenv import find_dotenv, load_dotenv
 from . import __version__, providers
 from .config import API_KEY_URL, ConfigError, Settings
 from .ingest import find_pdfs
-from .service import NoDocumentsError, build_index, load_tutor
+from .interactions import new_id
+from .report import DEFAULT_WEAK_SCORE, build_report
+from .service import NoDocumentsError, answer, build_index, load_tutor, open_log
 from .tutor import source_label
 from .vectorstore import StoreError, changed_sources, read_manifest
 
@@ -47,15 +49,20 @@ def cmd_ask(settings: Settings, args: argparse.Namespace) -> int:
         print('Give a question, e.g. stochasticgpt ask "What is a Poisson process?"')
         return 2
     tutor = load_tutor(settings)
-    hits = tutor.retrieve(question)
-    for piece in tutor.stream(question, hits):
+    _, hits, stream = answer(
+        tutor, question, settings, open_log(settings), interface="cli", session_id=new_id()
+    )
+    for piece in stream:
         print(piece, end="", flush=True)
     print()
     if args.sources and hits:
         print("\nSources:")
         for number, hit in enumerate(hits, start=1):
             excerpt = textwrap.shorten(hit.chunk.text, width=160, placeholder=" ...")
-            print(f"  {source_label(number, hit)} (score {hit.score:.3f}): {excerpt}")
+            print(
+                f"  {source_label(number, hit)} · {hit.chunk.source} "
+                f"(score {hit.score:.3f}): {excerpt}"
+            )
     return 0
 
 
@@ -133,6 +140,25 @@ def cmd_doctor(settings: Settings, args: argparse.Namespace) -> int:
     return 0 if not problems else 1
 
 
+def cmd_report(settings: Settings, args: argparse.Namespace) -> int:
+    log = open_log(settings)
+    if not log.enabled:
+        print("Logging is off (STOCHASTICGPT_LOGGING=off), so there is nothing to report.")
+        return 1
+    manifest = read_manifest(settings.index_dir)
+    print(f"Interaction log: {settings.log_file.resolve()}\n")
+    print(
+        build_report(
+            log.read(),
+            weak_score=args.weak_score,
+            limit=args.limit,
+            documents=manifest.documents if manifest else None,
+        ),
+        end="",
+    )
+    return 0
+
+
 def cmd_ui(_settings: Settings, args: argparse.Namespace) -> int:
     app = Path(__file__).with_name("app.py")
     command = [sys.executable, "-m", "streamlit", "run", str(app), *args.extra]
@@ -165,6 +191,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="also make one small embedding and chat call to test the key",
     )
 
+    report = sub.add_parser(
+        "report", help="summarise logged questions, answers and feedback: what to improve"
+    )
+    report.add_argument(
+        "--weak-score",
+        type=float,
+        default=DEFAULT_WEAK_SCORE,
+        help=f"list questions whose best excerpt scored below this (default {DEFAULT_WEAK_SCORE})",
+    )
+    report.add_argument(
+        "--limit", type=int, default=10, help="maximum questions listed per section (default 10)"
+    )
+
     sub.add_parser(
         "ui",
         help="start the Streamlit web app (extra arguments go to `streamlit run`)",
@@ -172,7 +211,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-COMMANDS = {"ingest": cmd_ingest, "ask": cmd_ask, "doctor": cmd_doctor, "ui": cmd_ui}
+COMMANDS = {
+    "ingest": cmd_ingest,
+    "ask": cmd_ask,
+    "doctor": cmd_doctor,
+    "report": cmd_report,
+    "ui": cmd_ui,
+}
 
 
 def main(argv: list[str] | None = None) -> int:

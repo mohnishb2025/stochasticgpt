@@ -1,8 +1,9 @@
-"""The two operations the CLI and the web app share: build the index, and load a ready tutor."""
+"""Operations the CLI and the web app share: build the index, load a tutor, answer and log."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
@@ -10,8 +11,9 @@ from langchain_core.language_models import BaseChatModel
 from . import providers
 from .config import Settings
 from .ingest import IngestResult, ingest_directory
-from .tutor import Tutor
-from .vectorstore import VectorStore
+from .interactions import Interaction, InteractionLog, source_record
+from .tutor import EMPTY_REPLY_ANSWER, Tutor
+from .vectorstore import Hit, VectorStore
 
 
 class NoDocumentsError(RuntimeError):
@@ -64,3 +66,70 @@ def load_tutor(
         llm=llm or providers.make_chat_model(settings),
         top_k=settings.top_k,
     )
+
+
+def open_log(settings: Settings) -> InteractionLog:
+    """The interaction log configured by ``STOCHASTICGPT_LOGGING`` / ``STOCHASTICGPT_LOG_FILE``."""
+    return InteractionLog(settings.log_file if settings.logging else None)
+
+
+def _ms(start: float) -> int:
+    return int((time.perf_counter() - start) * 1000)
+
+
+def answer(
+    tutor: Tutor,
+    question: str,
+    settings: Settings,
+    log: InteractionLog,
+    *,
+    interface: str,
+    session_id: str,
+) -> tuple[str, list[Hit], Iterator[str]]:
+    """Retrieve, then stream the answer; record the whole exchange in ``log``.
+
+    Returns ``(interaction_id, hits, stream)``. The record is written once the stream has been
+    consumed (or has failed), so it holds the full answer text and both timings. A failure while
+    retrieving is recorded too, then re-raised.
+    """
+    record = Interaction(
+        question=question,
+        interface=interface,
+        session_id=session_id,
+        chat_model=settings.chat_model,
+        embedding_model=settings.embedding_model,
+        thinking=settings.thinking,
+        top_k=settings.top_k,
+    )
+    start = time.perf_counter()
+    try:
+        hits = tutor.retrieve(question)
+    except Exception as exc:
+        record.outcome, record.error, record.retrieval_ms = "error", str(exc)[:500], _ms(start)
+        log.write(record)
+        raise
+    record.retrieval_ms = _ms(start)
+    record.sources = [source_record(rank, hit) for rank, hit in enumerate(hits, start=1)]
+
+    def stream() -> Iterator[str]:
+        parts: list[str] = []
+        started = time.perf_counter()
+        try:
+            for piece in tutor.stream(question, hits):
+                parts.append(piece)
+                yield piece
+        except Exception as exc:
+            record.outcome, record.error = "error", str(exc)[:500]
+            raise
+        else:
+            text = "".join(parts).strip()
+            if not hits:
+                record.outcome = "no_context"
+            elif text == EMPTY_REPLY_ANSWER:
+                record.outcome = "empty_reply"
+        finally:
+            record.answer = "".join(parts)
+            record.answer_ms = _ms(started)
+            log.write(record)
+
+    return record.id, hits, stream()

@@ -5,12 +5,15 @@ Start it with ``stochasticgpt ui`` (or ``streamlit run src/stochasticgpt/app.py`
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import streamlit as st
 from dotenv import find_dotenv, load_dotenv
 
-from stochasticgpt import providers
+from stochasticgpt import providers, service
 from stochasticgpt.config import API_KEY_URL, ConfigError, Settings
 from stochasticgpt.ingest import find_pdfs
+from stochasticgpt.interactions import Feedback, InteractionLog, new_id
 from stochasticgpt.service import NoDocumentsError, build_index, load_tutor
 from stochasticgpt.tutor import Tutor
 from stochasticgpt.vectorstore import StoreError, changed_sources, read_manifest
@@ -24,6 +27,38 @@ def get_tutor(_settings: Settings, cache_key: str) -> Tutor:
     # Streamlit skips hashing arguments that start with "_"; `cache_key` decides reuse instead.
     # It includes the index build time, so a rebuilt index replaces the cached tutor.
     return load_tutor(_settings)
+
+
+@st.cache_resource
+def get_log(path: str | None) -> InteractionLog:
+    # One log object per server process, so its lock covers every browser session.
+    return InteractionLog(None if path is None else Path(path))
+
+
+_RATINGS = {0: "down", 1: "up"}  # st.feedback("thumbs") returns 0 for thumbs down, 1 for up
+
+
+def _save_rating(log: InteractionLog, interaction_id: str, key: str) -> None:
+    log.write(Feedback(interaction_id, _RATINGS.get(st.session_state.get(key))))
+
+
+def _save_comment(log: InteractionLog, interaction_id: str, key: str, comment_key: str) -> None:
+    rating = _RATINGS.get(st.session_state.get(key))
+    log.write(Feedback(interaction_id, rating, st.session_state.get(comment_key, "").strip()))
+
+
+def feedback_controls(log: InteractionLog, interaction_id: str) -> None:
+    """Thumbs up/down under an answer; thumbs down also asks what was wrong."""
+    key = f"rating-{interaction_id}"
+    st.feedback("thumbs", key=key, on_change=_save_rating, args=(log, interaction_id, key))
+    if st.session_state.get(key) == 0:
+        comment_key = f"comment-{interaction_id}"
+        st.text_input(
+            "What was wrong or missing? (optional, press Enter to send)",
+            key=comment_key,
+            on_change=_save_comment,
+            args=(log, interaction_id, key, comment_key),
+        )
 
 
 def sidebar(settings: Settings) -> None:
@@ -69,6 +104,13 @@ def sidebar(settings: Settings) -> None:
     st.sidebar.divider()
     st.sidebar.caption(f"Chat model: `{settings.chat_model}`")
     st.sidebar.caption(f"Embedding model: `{settings.embedding_model}`")
+    if settings.logging:
+        st.sidebar.caption(
+            f"Questions, answers and feedback are saved to `{settings.log_file}` for "
+            "`stochasticgpt report`. Set STOCHASTICGPT_LOGGING=off to stop."
+        )
+    else:
+        st.sidebar.caption("Question logging is off.")
     if st.sidebar.button("Clear conversation"):
         st.session_state.messages = []
         st.rerun()
@@ -80,8 +122,8 @@ def show_sources(hits) -> None:
             # Same numbering as the prompt, so [n] in the answer points at this entry. The file
             # name goes in a code span so Markdown never reinterprets characters in it.
             st.markdown(
-                f"**[{number}]** `{hit.chunk.source}` · PDF page {hit.chunk.page} · "
-                f"score {hit.score:.3f}"
+                f"**[{number}]** {hit.chunk.heading or 'Document'} · PDF page {hit.chunk.page}"
+                f" · `{hit.chunk.source}` · score {hit.score:.3f}"
             )
             st.text(hit.chunk.text)
 
@@ -115,12 +157,16 @@ def main() -> None:
         st.error(str(exc))
         st.stop()
 
+    log = get_log(str(settings.log_file) if settings.logging else None)
+    st.session_state.setdefault("session_id", new_id())
     st.session_state.setdefault("messages", [])
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
             if message.get("sources"):
                 show_sources(message["sources"])
+            if message.get("id") and log.enabled:
+                feedback_controls(log, message["id"])
 
     question = st.chat_input("Ask about Markov chains, Poisson processes, queues...")
     if not question:
@@ -132,8 +178,15 @@ def main() -> None:
 
     with st.chat_message("assistant"):
         try:
-            hits = tutor.retrieve(question)
-            answer = st.write_stream(tutor.stream(question, hits))
+            interaction_id, hits, stream = service.answer(
+                tutor,
+                question,
+                settings,
+                log,
+                interface="web",
+                session_id=st.session_state.session_id,
+            )
+            answer = st.write_stream(stream)
         except StoreError as exc:
             st.error(str(exc))
             return
@@ -144,7 +197,11 @@ def main() -> None:
             return
         if hits:
             show_sources(hits)
-    st.session_state.messages.append({"role": "assistant", "content": answer, "sources": hits})
+        if log.enabled:
+            feedback_controls(log, interaction_id)
+    st.session_state.messages.append(
+        {"role": "assistant", "content": answer, "sources": hits, "id": interaction_id}
+    )
 
 
 main()

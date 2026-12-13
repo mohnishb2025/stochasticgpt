@@ -9,16 +9,21 @@ file formats are covered in [DATA_MODEL.md](DATA_MODEL.md).
 
 **What it does**
 
-- Reads a folder of course PDFs, extracts text page by page, splits it into chunks, embeds the
-  chunks, and saves a vector index to disk.
-- Answers a question by retrieving the most similar chunks and asking a chat model to explain the
-  answer step by step from those chunks only, citing them by number.
+- Reads a folder of course PDFs, detects each one's chapter number and title, extracts text page
+  by page, splits it into chunks, embeds the chunks with their chapter heading, and saves a
+  vector index to disk.
+- Answers a question by retrieving the most similar chunks (only from the named chapter when the
+  question names one) and asking a chat model to explain the answer step by step from those
+  chunks only, citing them by number. The model also gets the list of indexed chapters.
+- Logs each question, what was retrieved, the answer and user feedback to a local file, and
+  summarises that log with `stochasticgpt report`.
 - Offers two front ends over the same code: a Streamlit web app and a command line tool.
 
 **What it does not do** (none of this exists in the code)
 
 - No user accounts, authentication, or multi-tenant separation. It is a local, single-user app.
-- No database server of any kind. Persistent state is three files (see DATA_MODEL.md).
+- No database server of any kind. Persistent state is three index files and one log file (see
+  DATA_MODEL.md).
 - No conversation memory in the prompt: each question is answered independently.
 - No OCR. Image-only PDF pages are skipped.
 - No reranking, hybrid keyword search, or query rewriting. Retrieval is one vector search.
@@ -41,9 +46,10 @@ flowchart LR
         direction TB
         ui["Streamlit web app<br/>app.py"]
         cli["CLI<br/>cli.py"]
-        core["stochasticgpt package<br/>service · ingest · vectorstore · tutor · providers · config"]
+        core["stochasticgpt package<br/>service · ingest · vectorstore · tutor · providers ·<br/>interactions · report · config"]
         pdfs[("data/textbook/<br/>course PDFs")]
         idx[("index/<br/>index.faiss · chunks.jsonl · manifest.json")]
+        logs[("logs/<br/>interactions.jsonl")]
         env[(".env<br/>API key, settings")]
     end
     nvidia["NVIDIA API<br/>integrate.api.nvidia.com/v1<br/>embedding model + chat model"]
@@ -54,6 +60,7 @@ flowchart LR
     cli --> core
     core -->|read| pdfs
     core <-->|write on ingest / read on start| idx
+    core <-->|append per question / read by report| logs
     core -->|read at start| env
     core <-->|HTTPS: embeddings, chat| nvidia
 ```
@@ -69,11 +76,18 @@ flowchart TD
     cli["cli.py<br/>argparse commands"] --> service
     app --> providers
     cli --> providers
-    service["service.py<br/>build_index · load_tutor"] --> ingest
+    app --> interactions
+    cli --> interactions
+    cli --> report["report.py<br/>log summary"]
+    report --> ingest
+    service["service.py<br/>build_index · load_tutor · answer"] --> ingest
     service --> vectorstore
     service --> tutor
     service --> providers
+    service --> interactions["interactions.py<br/>JSONL log"]
+    interactions --> vectorstore
     tutor["tutor.py<br/>prompt · retrieve · stream"] --> vectorstore
+    tutor --> ingest
     vectorstore["vectorstore.py<br/>FAISS + JSONL store"] --> ingest
     ingest["ingest.py<br/>PDF → pages → chunks"]
     providers["providers.py<br/>NVIDIA clients · errors"] --> config
@@ -86,13 +100,15 @@ flowchart TD
 | Module | Responsibility | Key symbols |
 |---|---|---|
 | `config.py` | Read and validate settings from environment variables; hold defaults and URLs. | `Settings`, `Settings.from_env`, `Settings.require_api_key`, `ConfigError`, `DEFAULT_CHAT_MODEL`, `DEFAULT_EMBEDDING_MODEL` |
-| `ingest.py` | Find PDFs, extract page text with pypdf, split pages into chunks, hash files. | `find_pdfs`, `load_pages`, `split_pages`, `ingest_directory`, `Page`, `Chunk`, `SourceFile`, `IngestResult` |
-| `vectorstore.py` | Embed chunks into a FAISS index; save, load and validate the index directory; similarity search; staleness check. | `VectorStore.build/save/load/search`, `Manifest`, `Hit`, `read_manifest`, `changed_sources`, `StoreError` and subclasses |
+| `ingest.py` | Find PDFs, extract page text with pypdf, detect chapter number and title, split pages into chunks, hash files. | `find_pdfs`, `load_pages`, `detect_chapter`, `split_pages`, `ingest_directory`, `document_order`, `Page`, `Chunk`, `SourceFile`, `IngestResult` |
+| `vectorstore.py` | Embed chunks (with their heading) into a FAISS index; save, load and validate the index directory; similarity search, optionally limited to chapters; staleness check. | `VectorStore.build/save/load/search/chapters`, `embedding_text`, `Manifest`, `Hit`, `read_manifest`, `changed_sources`, `StoreError` and subclasses |
 | `providers.py` | Build the NVIDIA embedding and chat clients; list the public model catalog; classify and explain API failures. | `make_embeddings`, `make_chat_model`, `list_catalog_models`, `is_api_error`, `explain_api_error` |
-| `tutor.py` | Prompt construction, retrieval, and streaming of the answer. | `SYSTEM_PROMPT`, `build_messages`, `source_label`, `Tutor.retrieve/stream/ask`, `Answer` |
-| `service.py` | The two operations both front ends need. | `build_index`, `load_tutor`, `NoDocumentsError` |
-| `cli.py` | `stochasticgpt ingest/ask/doctor/ui` commands and error-to-exit-code handling. | `main`, `build_parser`, `cmd_*` |
-| `app.py` | Streamlit page: sidebar (index status and build), chat, sources. | `main`, `sidebar`, `show_sources`, `get_tutor` |
+| `tutor.py` | Prompt construction (including the contents list), chapter detection in questions, retrieval, and streaming of the answer. | `SYSTEM_PROMPT`, `build_messages`, `contents_list`, `mentioned_chapters`, `source_label`, `Tutor.retrieve/stream/ask`, `Answer` |
+| `service.py` | The operations both front ends need. | `build_index`, `load_tutor`, `answer`, `open_log`, `NoDocumentsError` |
+| `interactions.py` | Append-only JSON Lines log of questions and feedback. | `InteractionLog`, `Interaction`, `Feedback`, `source_record` |
+| `report.py` | Turn the log into a plain-text list of things to improve. | `build_report`, `DEFAULT_WEAK_SCORE` |
+| `cli.py` | `stochasticgpt ingest/ask/doctor/report/ui` commands and error-to-exit-code handling. | `main`, `build_parser`, `cmd_*` |
+| `app.py` | Streamlit page: sidebar (index status and build, logging note), chat, sources, feedback buttons. | `main`, `sidebar`, `show_sources`, `feedback_controls`, `get_tutor`, `get_log` |
 
 `service.build_index` and `service.load_tutor` take optional `embeddings` and `llm` arguments.
 The front ends pass nothing, so the NVIDIA clients from `providers` are used; the tests pass
@@ -168,17 +184,18 @@ sequenceDiagram
     S->>I: ingest_directory(data_dir, chunk_size, chunk_overlap)
     loop each PDF (sorted, recursive)
         I->>I: load_pages(): pypdf text per page, drop empty pages
+        I->>I: detect_chapter(first page): number + title, or file-name title
         I->>I: sha256_file()
         Note over I: unreadable or text-less files<br/>go to IngestResult.skipped
     end
-    I->>I: split_pages(): split each page separately
+    I->>I: split_pages(): split each page separately, copy chapter + title to chunks
     I-->>S: IngestResult(chunks, files, skipped)
     alt no chunks
         S-->>FE: NoDocumentsError (lists skipped files)
     end
     S->>V: VectorStore.build(chunks, embeddings, ...)
     loop batches of 64 chunks
-        V->>N: embed_documents(texts)
+        V->>N: embed_documents(heading + text per chunk)
         N-->>V: vectors
         V-->>FE: progress(done, total)
     end
@@ -191,6 +208,15 @@ sequenceDiagram
 Chunks are split per page (`split_pages`), never across a page boundary, so each chunk carries
 one exact page number for citations. The cost is that a passage running over a page break is cut
 in two.
+
+**Chapter headings.** Most pages never say which chapter they belong to. Before chapter
+detection, asking "Tell me about chapter 8" retrieved one chapter-8 excerpt and three from
+chapter 4, and "Which chapters do you have?" retrieved chapter 1, chapter 4 and appendix pages,
+so the model answered that it had only those. `detect_chapter` reads the chapter from each PDF's
+first page (all 11 textbook chapters were detected), and `embedding_text` puts the heading
+("Chapter 8: Queueing Theory") in front of every chunk before embedding. With headings alone,
+chapter-8 questions retrieved 3 of 4 excerpts from chapter 8 and "chapter 5" / "chapter 10"
+questions 4 of 4; the chapter filter in the next section makes it 4 of 4 for any named chapter.
 
 Measured on the course textbook (12 PDFs, 752 pages) on the author's laptop: 1,833 chunks, about
 75 seconds for `stochasticgpt ingest` including the embedding calls.
@@ -208,42 +234,68 @@ sequenceDiagram
     participant C as NVIDIA chat model
 
     U->>FE: question
-    FE->>T: retrieve(question)
-    T->>V: search(question, embeddings, top_k)
+    FE->>T: service.answer() → retrieve(question)
+    T->>T: mentioned_chapters(question): "chapter 8" → {8}
+    T->>V: search(question, embeddings, top_k, chapters)
     V->>E: embed_query(question)
     E-->>V: query vector
-    V->>V: L2-normalise, IndexFlatIP.search(k)
+    V->>V: L2-normalise, IndexFlatIP.search, keep named chapters
     V-->>T: list[Hit] (best first)
     T-->>FE: hits
     FE->>T: stream(question, hits)
     alt no hits
         T-->>FE: NO_CONTEXT_ANSWER (chat model not called)
     else
-        T->>C: stream([SystemMessage(SYSTEM_PROMPT), HumanMessage(numbered excerpts + question)])
+        T->>C: stream([SystemMessage(rules + contents list), HumanMessage(numbered excerpts + question)])
         loop tokens
             C-->>T: chunk
             T-->>FE: text (written to terminal / st.write_stream)
         end
     end
-    FE-->>U: answer, then numbered sources [n] file · PDF page · score
+    FE-->>U: answer, numbered sources [n] chapter · PDF page · file · score, feedback buttons (web)
+    FE->>FE: service.answer() appends the interaction to logs/interactions.jsonl
 ```
 
 **Retrieval.** `VectorStore.search` embeds the question, normalises it, and asks the flat FAISS
 index for the `top_k` (default 4) highest inner products, which are cosine similarities. Search is
 exact; nothing is approximated.
 
-**Prompt.** `build_messages` numbers the excerpts `[1]..[k]` and labels each with its file and PDF
-page (`source_label`). `SYSTEM_PROMPT` tells the model to answer only from the excerpts, to say so
-when they are insufficient, to explain step by step for a college student, to write LaTeX, and to
-cite excerpts by number only. Numbers replaced file-name labels after a small test: with
+**Chapter filter.** `mentioned_chapters` finds chapter references such as "chapter 8", "Ch. 4",
+"ch8" or "chapters 4 and 6" (a regular expression) and keeps those that exist in the index. When there are any,
+`search` ranks every vector and returns only chunks from those chapters. A chapter number alone
+carries almost no meaning for an embedding model, so this filter, rather than the vector, decides
+which chapter is searched. A reference to a chapter that is not indexed ("chapter 12") falls back
+to a normal search, and the contents list lets the model say it has no such chapter.
+
+**Prompt.** `build_messages` numbers the excerpts `[1]..[k]` and labels each with its chapter
+heading and PDF page (`source_label`, falling back to the file name). `SYSTEM_PROMPT` tells the
+model to answer only from the excerpts, to say so when they are insufficient, to explain step by
+step for a college student, to write LaTeX, to cite excerpts by number only, and to answer
+questions about available chapters from the contents list (`contents_list`) appended to the
+system message. With that list, "What chapters do you have?" is answered with all 11 chapters
+and the appendix. Numbers replaced file-name labels after a small test: with
 file-name labels the model cited a file that was not among the excerpts and a page that had not
 been retrieved; with numbers, the same kind of questions produced only numbers that existed. The
-front ends print the same numbering next to each source. Citation is an instruction, not an enforced check: the model can still omit
-citations.
+front ends print the same numbering next to each source. Citation is an instruction, not an
+enforced check: the model can still omit citations.
 
 **Streaming.** `Tutor.stream` yields text as it arrives. The CLI prints it; the web app passes the
 generator to `st.write_stream`. `_text` keeps only text parts when a model returns structured
 content blocks.
+
+**Logging.** Both front ends call `service.answer`, which wraps retrieval and the stream: it
+times both, classifies the outcome (`answered`, `no_context`, `empty_reply`, `error`), and writes
+one `Interaction` record when the stream finishes or fails (a retrieval failure is recorded too,
+then re-raised). In the web app, `feedback_controls` shows `st.feedback` thumbs under each answer
+and, after a thumbs down, a comment box; each change writes a `Feedback` record. Logging is local,
+on by default, and controlled by `STOCHASTICGPT_LOGGING` / `STOCHASTICGPT_LOG_FILE`.
+
+**Report.** `stochasticgpt report` (`report.build_report`) reads the log and prints: an overview
+(question count, sessions, outcomes, median and 90th-percentile response time); thumbs-down
+answers with comments; questions whose best excerpt scored below `--weak-score` (default 0.25,
+chosen from the scores observed in section 11); answers whose wording says the material was
+missing (a regular expression, so it is labelled as a heuristic); errors and empty replies; and
+which chapter supplied the best excerpt, plus chapters never retrieved.
 
 ## 8. Error handling
 
@@ -264,7 +316,10 @@ A test checks this (`test_programming_errors_are_not_disguised_as_api_errors`).
 
 - **Index:** loaded once per Streamlit server process by `get_tutor` (`st.cache_resource`), keyed
   by the settings and the index's `created_at`, so a rebuild is picked up without a restart.
-- **Conversation:** `st.session_state.messages`, per browser session, display only.
+- **Conversation:** `st.session_state.messages`, per browser session, display only; each
+  assistant message keeps its interaction id for the feedback buttons.
+- **Log:** one `InteractionLog` per server process (`get_log`, `st.cache_resource`); a lock
+  serialises appends from concurrent sessions.
 - **Settings and `.env`:** read when the CLI starts or when the Streamlit script runs. Because
   `load_dotenv` does not overwrite variables that are already set, editing `.env` takes effect in
   the web app after restarting it.
@@ -274,8 +329,10 @@ A test checks this (`test_programming_errors_are_not_disguised_as_api_errors`).
 | Layer | How | Files |
 |---|---|---|
 | Unit | Settings parsing and validation; page extraction and chunking; vector store build/save/load/search, file schemas, mismatch and staleness checks; prompt construction; error classification. | `tests/test_config.py`, `test_ingest.py`, `test_vectorstore.py`, `test_tutor.py`, `test_providers.py` |
-| CLI end to end | `main([...])` with fake models: ingest then ask, doctor, error exits, `ui` argument pass-through. | `tests/test_cli.py` |
-| Web app | The real `app.py` driven headlessly with `streamlit.testing.v1.AppTest`: missing key, empty index, build index, ask, API error. | `tests/test_app.py` |
+| Chapters | Chapter detection (textbook-style title pages, appendix and fallbacks), chapter fields on files and chunks, headings in embedded text, v1 index rejection, chapter references in questions, chapter-filtered retrieval, contents list in the prompt. | `tests/test_chapters.py` |
+| Log and report | Log round trip, disabled log, malformed lines, write failures; `service.answer` outcomes (answered, empty reply, no context, errors in retrieval and streaming); every report section. | `tests/test_interactions.py`, `tests/test_report.py` |
+| CLI end to end | `main([...])` with fake models: ingest then ask (logged), report, logging off, doctor, error exits, `ui` argument pass-through. | `tests/test_cli.py` |
+| Web app | The real `app.py` driven headlessly with `streamlit.testing.v1.AppTest`: missing key, empty index, build index, ask, API error, question and feedback logging. | `tests/test_app.py` |
 | Live | Builds an index and asks a question against the real NVIDIA API. Skipped unless `STOCHASTICGPT_LIVE_TESTS=1`. | `tests/test_live.py` |
 
 The offline tests use `KeywordEmbeddings` (bag-of-words vectors, so related texts really are
@@ -288,11 +345,12 @@ HTTP(S) traffic pointed at a closed local port and passed.
 | Quantity | Value | Source |
 |---|---|---|
 | Course textbook | 12 PDFs, 752 pages → 1,833 chunks | real ingest |
-| Index size | `index.faiss` 15.0 MB, `chunks.jsonl` 1.7 MB | real ingest |
+| Index size | `index.faiss` 15.0 MB, `chunks.jsonl` 1.8 MB | real ingest |
 | Ingest time | about 75 s (text extraction + embedding calls) | real ingest, one laptop |
 | Answer time (CLI) | about 11 s per answer for step-by-step answers | two real questions |
 | Search cost | `num_chunks × dimension` multiply-adds per question (about 3.8 million here) | `IndexFlatIP` |
 | Memory | about `num_chunks × dimension × 4` bytes for vectors (about 15 MB here) | `IndexFlatIP` |
+| Retrieval scores (best excerpt) | specific questions with the right passage about 0.28-0.63; short "explain chapter 8" questions 0.24-0.32 even when right; off-target retrievals seen while debugging 0.13-0.23 | real questions, `nvidia/nemotron-3.5-embed-1b` |
 
 A flat index is the right choice at this size: exact results, no training step, and search time
 far below the model latency. It stays reasonable up to roughly hundreds of thousands of chunks;
@@ -309,18 +367,23 @@ beyond that an approximate index (FAISS IVF or HNSW) would be the next step.
   `NVIDIA_USAGE_TELEMETRY_ENABLED=false`.
 - The web app has no authentication. Streamlit listens on port 8501; run it only on a network you
   trust.
+- The interaction log stores every question and answer in plain text on disk (`logs/`,
+  git-ignored). Anyone using a shared copy of the app should be told; `STOCHASTICGPT_LOGGING=off`
+  disables it.
 
 ## 13. Decisions and trade-offs
 
 | Decision | Alternatives | Why this one | Cost |
 |---|---|---|---|
-| Own small vector store over FAISS (`vectorstore.py`) | `langchain_community.vectorstores.FAISS`; a vector database server | No dependency on a package being sunset; no pickle; explicit manifest with model and file hashes; about 200 lines that are fully tested. | Features such as metadata filtering would have to be written by hand. |
+| Own small vector store over FAISS (`vectorstore.py`) | `langchain_community.vectorstores.FAISS`; a vector database server | No dependency on a package being sunset; no pickle; explicit manifest with model and file hashes; about 220 lines that are fully tested. | Features such as metadata filtering are written by hand (the chapter filter is). |
 | Exact flat index | IVF, HNSW | Corpus is small; exact; nothing to tune or train. | Linear search cost (irrelevant at this size). |
 | Chunk within pages | Chunk across the whole document | Exact page citation for every chunk. | Passages spanning a page break are split. |
 | Hosted NVIDIA models | Local models (e.g. via Ollama) | No GPU needed; free tier; strong models. | Needs network and a key; models get retired; text leaves the machine. |
 | Thinking off by default | Reasoning on | Faster first token; no empty answers from exhausted budgets. | Possibly weaker multi-step derivations; `STOCHASTICGPT_THINKING=on` restores it. |
 | Numbered citations | File-name citations | In a small test, file-name labels produced wrong citations and numbers did not. | The reader maps numbers to the sources list. |
 | Full rebuild on change | Incremental add/remove | Simple, always consistent. | Re-embeds everything (about 75 s for the textbook). |
+| Chapter heading in the embedded text, plus a filter for named chapters | Heading only; filter only; separate chapter classifier | Heading helps every question about a chapter's topic; the filter makes explicit "chapter N" questions exact. Both measured (section 6). | Index format changed (v2), so old indexes must be rebuilt; the filter ranks every vector. |
+| Local JSON Lines log | A database; a hosted analytics service | No server, readable with any tool, nothing leaves the machine. | One file grows without limit; no multi-machine aggregation. |
 | Single-turn questions | Conversation memory | Retrieval quality: follow-ups like "why?" retrieve poorly without query rewriting. | No follow-up context. |
 
 ## 14. Known limitations and what to revisit
@@ -338,3 +401,12 @@ beyond that an approximate index (FAISS IVF or HNSW) would be the next step.
   updates could be added.
 - **Model churn.** Defaults will age; `doctor --live` detects it, but the defaults need updating
   by hand.
+- **Chapter detection relies on the textbook's layout.** A PDF whose first page is not "title,
+  then `N.1` heading" is listed under its file name and gets no chapter number, so "chapter N"
+  questions cannot be filtered to it. Chapter references are found with a regular expression:
+  "chapter 8", "ch. 8", "ch8" and lists such as "chapters 4 and 6" work; spelled-out numbers
+  ("chapter eight") are not recognised.
+- **The report's thresholds are heuristics.** The weak-retrieval cutoff depends on the embedding
+  model, and "material was missing" is detected by wording. They point at questions to read, not
+  verdicts.
+- **The log is never rotated.** It grows by roughly the length of each answer per question.

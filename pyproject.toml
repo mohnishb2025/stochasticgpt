@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stochasticgpt"
-version = "0.2.0"
+version = "0.3.0"
 description = "A retrieval-augmented (RAG) tutor for an introductory stochastic processes course, answering from your own course PDFs with NVIDIA-hosted models."
 readme = "README.md"
 requires-python = ">=3.10"

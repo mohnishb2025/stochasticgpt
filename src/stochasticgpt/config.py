@@ -19,6 +19,9 @@ THINKING_MODES = ("off", "on", "default")
 
 DEFAULT_DATA_DIR = Path("data/textbook")
 DEFAULT_INDEX_DIR = Path("index")
+DEFAULT_LOG_FILE = Path("logs/interactions.jsonl")
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
 
 
 class ConfigError(ValueError):
@@ -44,6 +47,9 @@ class Settings:
     # reasoning tokens count against max_tokens), "default" sends nothing and lets the model
     # decide. Use "default" for models that reject the `chat_template_kwargs` parameter.
     thinking: str = "off"
+    # Local log of questions, retrieved excerpts, answers and feedback (see interactions.py).
+    logging: bool = True
+    log_file: Path = DEFAULT_LOG_FILE
 
     def __post_init__(self) -> None:
         if self.chunk_size < 100:
@@ -84,6 +90,16 @@ class Settings:
                 what = "an integer" if kind is int else "a number"
                 raise ConfigError(f"{name} must be {what}, got {raw!r}.") from None
 
+        def flag(name: str, default: bool) -> bool:
+            raw = env.get(name, "").strip().lower()
+            if not raw:
+                return default
+            if raw in _TRUE:
+                return True
+            if raw in _FALSE:
+                return False
+            raise ConfigError(f"{name} must be on or off, got {raw!r}.")
+
         api_key = env.get("NVIDIA_API_KEY", "").strip() or None
         return cls(
             api_key=api_key,
@@ -97,6 +113,8 @@ class Settings:
             temperature=number("STOCHASTICGPT_TEMPERATURE", cls.temperature, float),
             max_tokens=number("STOCHASTICGPT_MAX_TOKENS", cls.max_tokens, int),
             thinking=text("STOCHASTICGPT_THINKING", cls.thinking).lower(),
+            logging=flag("STOCHASTICGPT_LOGGING", cls.logging),
+            log_file=Path(text("STOCHASTICGPT_LOG_FILE", str(DEFAULT_LOG_FILE))),
         )
 
     def require_api_key(self) -> str:

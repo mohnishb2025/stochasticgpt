@@ -99,11 +99,12 @@ def test_manifest_and_chunk_files_follow_the_documented_schema(tmp_path: Path, t
         "created_at",
         "documents",
     }
-    assert set(manifest["documents"][0]) == {"file", "sha256", "pages"}
+    assert set(manifest["documents"][0]) == {"file", "sha256", "pages", "chapter", "title"}
     lines = (tmp_path / "index" / CHUNKS_FILE).read_text(encoding="utf-8").splitlines()
     assert len(lines) == manifest["num_chunks"]
     first = json.loads(lines[0])
-    assert set(first) == {"id", "source", "page", "text"} and first["id"] == 0
+    assert set(first) == {"id", "source", "page", "text", "chapter", "title"}
+    assert first["id"] == 0 and first["chapter"] == 4 and first["title"] == "Markov Chains"
 
 
 def test_save_works_on_a_non_ascii_path(tmp_path: Path, textbook_dir: Path):

@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 (2026-12-13)
+
+### Fixed
+
+- **The tutor claimed only some chapters existed.** Asked "Which chapters do you have?", it
+  answered from the four excerpts it happened to retrieve (chapters 1 and 4 and the appendix),
+  and "Tell me about chapter 8" retrieved three chapter-4 excerpts out of four. All 11 chapters
+  were in fact indexed. Now:
+  - each PDF's chapter number and title are detected from its first page;
+  - chunks are embedded with their chapter heading;
+  - questions that name a chapter ("chapter 8", "chapters 4 and 6") search only those chapters;
+  - the system prompt lists every indexed chapter.
+
+  Excerpt labels and source lists show "Chapter 8: Queueing Theory, PDF page 3".
+
+### Added
+
+- Local question log (`logs/interactions.jsonl`): question, retrieved excerpts with scores,
+  answer, timings, models and outcome, from both the CLI and the web app.
+  `STOCHASTICGPT_LOGGING` and `STOCHASTICGPT_LOG_FILE` control it.
+- Thumbs up/down under each answer in the web app, with a comment box after thumbs down.
+- `stochasticgpt report`: feedback, weak retrievals, answers saying the material was missing,
+  errors, response times and chapter usage.
+
+### Changed
+
+- Index format v2 (chapter and title on chunks and documents). Indexes built by 0.2 must be
+  rebuilt with `stochasticgpt ingest`.
+
 ## 0.2.0 (2026-12-12)
 
 Rewrite of the original two-script prototype (`app.py`, `finalapp.py`) into an installable

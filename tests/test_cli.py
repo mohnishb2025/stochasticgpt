@@ -16,7 +16,11 @@ def test_ingest_then_ask(project_env, fake_models, capsys):
     assert main(["ask", "What", "is", "a", "Poisson", "process?"]) == 0
     out = capsys.readouterr().out
     assert "A Poisson process counts events." in out
-    assert "Sources:\n  [1] " in out and "chapter5.pdf, PDF page 1 (score " in out
+    assert "Sources:\n  [1] " in out
+    assert (
+        "Chapter 5: The Exponential Distribution and the Poisson Process, PDF page 1 · "
+        "chapter5.pdf (score " in out
+    )
 
 
 def test_ask_without_sources(project_env, fake_models, capsys):
@@ -111,3 +115,40 @@ def test_ui_launches_streamlit_on_the_packaged_app(monkeypatch):
 def test_parser_requires_a_command():
     with pytest.raises(SystemExit):
         build_parser().parse_args([])
+
+
+def test_ask_is_logged_and_report_summarises_it(project_env, fake_models, capsys):
+    import json
+
+    main(["ingest"])
+    assert main(["ask", "--no-sources", "What", "is", "a", "Poisson", "process?"]) == 0
+    lines = (project_env / "logs" / "interactions.jsonl").read_text(encoding="utf-8").splitlines()
+    record = json.loads(lines[-1])
+    assert record["interface"] == "cli" and record["question"] == "What is a Poisson process?"
+    assert record["outcome"] == "answered" and record["sources"]
+    capsys.readouterr()
+
+    assert main(["report", "--weak-score", "0.99"]) == 0
+    out = capsys.readouterr().out
+    assert "Interaction log:" in out and "1 questions (1 cli)" in out
+    assert "Weak retrieval (best excerpt scored below 0.99)" in out
+    assert "What is a Poisson process?" in out
+    assert "Never retrieved for any question:" in out  # top_k=2 of 3 chapters
+
+
+def test_logging_off_writes_nothing_and_report_says_so(
+    project_env, fake_models, monkeypatch, capsys
+):
+    monkeypatch.setenv("STOCHASTICGPT_LOGGING", "off")
+    main(["ingest"])
+    main(["ask", "Poisson"])
+    assert not (project_env / "logs").exists()
+    capsys.readouterr()
+    assert main(["report"]) == 1
+    assert "Logging is off" in capsys.readouterr().out
+
+
+def test_invalid_logging_flag(project_env, monkeypatch, capsys):
+    monkeypatch.setenv("STOCHASTICGPT_LOGGING", "sometimes")
+    assert main(["doctor"]) == 1
+    assert "STOCHASTICGPT_LOGGING must be on or off" in capsys.readouterr().err

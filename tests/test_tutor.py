@@ -51,7 +51,8 @@ def test_ask_retrieves_then_answers_from_the_excerpts(settings):
     assert answer.sources[0].chunk.source == "chapter5.pdf"
     assert len(answer.sources) == settings.top_k
     sent = chat.calls[0][1].content
-    assert "[1] chapter5.pdf, PDF page 1" in sent and "interarrival times are exponential" in sent
+    assert "[1] Chapter 5: The Exponential Distribution and the Poisson Process, PDF page 1" in sent
+    assert "interarrival times are exponential" in sent
 
 
 def test_no_hits_means_no_model_call():

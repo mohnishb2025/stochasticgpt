@@ -19,15 +19,21 @@ from stochasticgpt.config import Settings
 
 
 def make_pdf(path: Path, pages: list[str]) -> Path:
-    """Write a minimal valid PDF with one line of Helvetica text per page ("" = blank page)."""
+    """Write a minimal valid PDF of Helvetica text.
+
+    Each item of ``pages`` is one page; a newline in it starts a new line, "" is a blank page.
+    """
     objects: list[bytes] = []
     kids = []
     font_id = 3 + 2 * len(pages)
     for i, text in enumerate(pages):
         page_id, content_id = 3 + 2 * i, 4 + 2 * i
         kids.append(f"{page_id} 0 R")
-        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode() if text else b""
+        lines = []
+        for row, line in enumerate(text.split("\n") if text else []):
+            escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            lines.append(f"BT /F1 12 Tf 72 {720 - 16 * row} Td ({escaped}) Tj ET")
+        stream = "\n".join(lines).encode()
         objects.append(
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
             f"/Resources << /Font << /F1 {font_id} 0 R >> >> "
@@ -102,18 +108,22 @@ class RecordingChatModel(BaseChatModel):
             yield ChatGenerationChunk(message=AIMessageChunk(content=word + " "))
 
 
+# First pages follow the textbook's layout (title lines, then "N.1 ..."), so chapters are detected.
 TEXTBOOK = {
     "chapter4.pdf": [
+        "Markov Chains\n4.1 Introduction\n"
         "A Markov chain is a stochastic process whose next state depends only on the "
         "current state. The transition probability matrix P holds the one step probabilities.",
         "",  # blank page: must be skipped
         "A state is recurrent if the chain returns to it with probability one.",
     ],
     "chapter5.pdf": [
+        "The Exponential Distribution\nand the Poisson Process\n5.1 Introduction\n"
         "The exponential distribution is memoryless. A Poisson process counts events that "
         "occur at rate lambda; interarrival times are exponential.",
     ],
     "queues/chapter8.pdf": [
+        "Queueing Theory\n8.1 Introduction\n"
         "Queueing theory studies waiting lines. In the M/M/1 queue arrivals are Poisson and "
         "service times are exponential with a single server.",
     ],

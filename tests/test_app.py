@@ -48,8 +48,9 @@ def test_build_index_then_ask_a_question(app, fake_models):
     assert "A Poisson process counts events." in app.chat_message[1].markdown[0].value
     assert app.expander[0].label.startswith("Sources (2 excerpts)")
     labels = [m.value for m in app.expander[0].markdown]
-    assert labels[0].startswith("**[1]** `") and "· PDF page " in labels[0]
-    assert labels[1].startswith("**[2]** `")
+    assert labels[0].startswith("**[1]** Chapter ") and " · PDF page " in labels[0]
+    assert "`" in labels[0] and "score" in labels[0]
+    assert labels[1].startswith("**[2]** Chapter ")
 
 
 def test_api_error_is_shown_not_raised(app, monkeypatch):
@@ -65,3 +66,27 @@ def test_api_error_is_shown_not_raised(app, monkeypatch):
     app.chat_input[0].set_value("hello").run()
     assert not app.exception
     assert "NVIDIA rejected the API key" in app.error[0].value
+
+
+def test_questions_and_feedback_are_logged(app, project_env):
+    import json
+
+    app.run()
+    app.sidebar.button[0].click().run()
+    app.chat_input[0].set_value("What is a Poisson process?").run()
+    assert not app.exception
+    assert any("interactions.jsonl" in c.value for c in app.sidebar.caption)
+
+    app.feedback[0].set_value(0).run()  # thumbs down
+    assert not app.exception
+    app.text_input[0].set_value("Too short, no derivation").run()
+    assert not app.exception
+
+    path = project_env / "logs" / "interactions.jsonl"
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    interaction = records[0]
+    assert interaction["type"] == "interaction" and interaction["interface"] == "web"
+    assert interaction["question"] == "What is a Poisson process?"
+    feedback = [r for r in records if r["type"] == "feedback"]
+    assert feedback[0] == {**feedback[0], "interaction_id": interaction["id"], "rating": "down"}
+    assert feedback[-1]["comment"] == "Too short, no derivation"

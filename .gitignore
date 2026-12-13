@@ -29,3 +29,9 @@ Thumbs.db
 
 # Local tool settings
 .claude/
+
+# Question / answer / feedback log (contains what users asked)
+logs/
+
+# Streamlit agent skills (environment-specific symlinks from `streamlit skills`)
+.agents/

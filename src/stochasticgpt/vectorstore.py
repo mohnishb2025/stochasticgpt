@@ -25,7 +25,7 @@ from langchain_core.embeddings import Embeddings
 
 from .ingest import Chunk, SourceFile, find_pdfs, relative_name, sha256_file
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # v2: chapter and title on chunks and documents, headings embedded
 INDEX_FILE = "index.faiss"
 CHUNKS_FILE = "chunks.jsonl"
 MANIFEST_FILE = "manifest.json"
@@ -71,6 +71,16 @@ class Hit:
 
     chunk: Chunk
     score: float
+
+
+def embedding_text(chunk: Chunk) -> str:
+    """The text that is embedded for a chunk: its chapter heading, then the chunk itself.
+
+    Page text rarely says which chapter it belongs to, so without the heading a question such
+    as "summarise chapter 8" matched chunks from other chapters. Only the vector sees the
+    heading; ``chunk.text`` (what is shown and sent to the chat model) stays unchanged.
+    """
+    return f"{chunk.heading}\n{chunk.text}" if chunk.heading else chunk.text
 
 
 def _normalise(vectors: np.ndarray) -> np.ndarray:
@@ -125,7 +135,8 @@ class VectorStore:
         batches = []
         for start in range(0, len(chunks), EMBED_BATCH_SIZE):
             batch = chunks[start : start + EMBED_BATCH_SIZE]
-            batches.append(np.asarray(embeddings.embed_documents([c.text for c in batch])))
+            texts = [embedding_text(c) for c in batch]
+            batches.append(np.asarray(embeddings.embed_documents(texts)))
             if progress:
                 progress(min(start + EMBED_BATCH_SIZE, len(chunks)), len(chunks))
         vectors = _normalise(np.vstack(batches))
@@ -179,17 +190,35 @@ class VectorStore:
             chunks = [Chunk(**json.loads(line)) for line in fh if line.strip()]
         return cls(index, chunks, manifest)
 
-    def search(self, query: str, embeddings: Embeddings, k: int) -> list[Hit]:
-        """Return the ``k`` chunks closest to ``query``, best first."""
+    @property
+    def chapters(self) -> set[int]:
+        """Chapter numbers present in the index."""
+        return {c.chapter for c in self.chunks if c.chapter is not None}
+
+    def search(
+        self,
+        query: str,
+        embeddings: Embeddings,
+        k: int,
+        chapters: set[int] | None = None,
+    ) -> list[Hit]:
+        """Return the ``k`` chunks closest to ``query``, best first.
+
+        With ``chapters``, only chunks from those chapters are returned. The flat index has no
+        filtered search, so this ranks every vector and filters the ranking: exact, and cheap at
+        textbook size (a few thousand vectors).
+        """
         vector = _normalise(np.asarray([embeddings.embed_query(query)]))
         if vector.shape[1] != self.index.d:
             raise IndexMismatchError(
                 f"Query embedding has {vector.shape[1]} dimensions but the index has "
                 f"{self.index.d}. Run `stochasticgpt ingest` to rebuild the index."
             )
-        scores, ids = self.index.search(vector, min(k, self.index.ntotal))
-        return [
+        depth = self.index.ntotal if chapters else min(k, self.index.ntotal)
+        scores, ids = self.index.search(vector, depth)
+        hits = [
             Hit(chunk=self.chunks[i], score=float(s))
             for s, i in zip(scores[0], ids[0], strict=True)
-            if i != -1
+            if i != -1 and (not chapters or self.chunks[i].chapter in chapters)
         ]
+        return hits[:k]
