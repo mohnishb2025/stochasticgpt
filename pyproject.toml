@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stochasticgpt"
+version = "0.2.0"
+description = "A retrieval-augmented (RAG) tutor for an introductory stochastic processes course, answering from your own course PDFs with NVIDIA-hosted models."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Mohnish Behera" }]
+keywords = ["rag", "tutor", "stochastic-processes", "faiss", "streamlit", "nvidia"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Education",
+]
+dependencies = [
+    "faiss-cpu>=1.8",
+    "langchain-core>=1.0,<2",
+    "langchain-nvidia-ai-endpoints>=1.0,<2",
+    "langchain-text-splitters>=1.0,<2",
+    "numpy>=1.26",
+    "pypdf>=4.0",
+    "python-dotenv>=1.0",
+    "streamlit>=1.40",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+stochasticgpt = "stochasticgpt.cli:main"
+
+[project.urls]
+Repository = "https://github.com/mohnishb2025/stochasticgpt"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/stochasticgpt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "live: calls the real NVIDIA API; skipped unless STOCHASTICGPT_LIVE_TESTS=1 and NVIDIA_API_KEY are set",
+]
+filterwarnings = [
+    # The NVIDIA client warns when it sees a model id it has no metadata for.
+    "ignore::UserWarning:langchain_nvidia_ai_endpoints.*",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["stochasticgpt", "conftest"]
