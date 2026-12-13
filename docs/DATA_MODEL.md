@@ -409,3 +409,41 @@ streaming (or failed). Used by both the CLI (`ask`) and the web app.
 Several feedback records can exist for one interaction; `stochasticgpt report` uses the last
 rating and the last non-empty comment. A failed write is reported through Python's `logging`
 module and never interrupts an answer.
+
+## Eval cases
+
+`evals/cases.jsonl` (committed), read by `load_cases()` in `src/stochasticgpt/evals.py`. JSON
+Lines, one case per line. `load_cases` rejects unknown fields, duplicate ids, and the
+combinations marked below, naming the line.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `id` | string | yes | Unique name, e.g. `littles-law`. |
+| `question` | string | yes | Asked exactly as written (typos included on purpose). |
+| `kind` | string | no (default `single`) | `single`, `chapter`, `followup`, `contents` or `out_of_scope`. |
+| `expect_chapters` | array of integers | for `single`, `chapter`, `followup`; forbidden otherwise | Chapter(s) the answer should come from. |
+| `history` | array of `{"question", "answer"}` | for `followup` only | Earlier turns, oldest first, sent as the conversation. |
+| `must_mention` | array of strings | no | Phrases the answer must contain (case-insensitive). For `contents` cases without it, the answer must name every indexed chapter title. |
+| `note` | string | no | Where the case came from, or what it tests. |
+
+`stochasticgpt eval-import` writes drafts in the same format to `evals/candidates.jsonl`
+(git-ignored) with `expect_chapters` empty, so they fail validation until someone labels them.
+
+## Eval results
+
+`stochasticgpt eval` writes one JSON file per run to `evals/results/` (git-ignored, since it holds
+generated answers), named `<UTC time>-<chat model>.json`, via `save_results()`:
+
+- `meta`: `timestamp`, `version`, `chat_model`, `embedding_model`, `judge_model` (null without
+  `--judge`), `thinking`, `top_k`, `history_turns`, `max_tokens`, `cases_file`, `cases_sha256`
+  (so two runs can be checked to use the same cases), `cases`, `repeat`, `retrieval_only`.
+- `summary`: `overall` and `by_kind`, each with `cases`, `errors`, `retrieval_hit`,
+  `retrieval_precision`, `retrieval_mrr` (0-1, or null where not applicable), `checks` (pass rate
+  per check name), `judge` (mean 1-5 per score), `judge_errors`, `latency_median_s`.
+- `cases`: one `CaseResult` per case and run: `id`, `kind`, `question`, `run`, `search_query`,
+  `sources` (same shape as in the interaction log), `retrieval` (`hit`, `precision`,
+  `reciprocal_rank`), `answer`, `checks`, `judge` (`grounded`, `answers_question`, `clarity`,
+  `declined`, `comment`, or `error`), `latency_ms`, `error`.
+
+`stochasticgpt eval --rescore <file>` re-runs the answer checks on a results file's stored
+answers (no model calls) and rewrites the file with a `rescored_at` time in `meta`.

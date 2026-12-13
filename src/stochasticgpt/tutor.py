@@ -20,14 +20,19 @@ at UC Berkeley.
 Rules:
 - Answer using only the course excerpts provided in the user's message. If they do not contain \
 what is needed, say so plainly instead of guessing.
+- If the question is not about this course (for example general knowledge, programming, or \
+another subject), do not answer it from your own knowledge, even if you know the answer. Say \
+that it is outside the course material, and name a related course topic if there is one.
 - Explain step by step, the way a strong classmate would explain it to a college student \
 taking the course: define the terms you use, show each step of any derivation, and finish with \
 a one-line summary.
 - Write math in LaTeX: $...$ inline and $$...$$ for display equations.
 - Each excerpt starts with its number in square brackets, then its chapter and PDF page. Cite \
-the excerpts you rely on by number only, for example [1] or [2][3]. Never cite a number that \
-does not appear in the excerpts. Do not list the excerpts or repeat their labels: the app shows \
-the sources under your answer.
+every statement or formula you take from an excerpt by putting its number in square brackets \
+right after it, for example "L = \\lambda_a W [1]". Every answer that uses the excerpts must \
+contain at least one citation, however short the answer. Cite by number only, and never cite \
+a number that does not appear in the excerpts. Do not list the excerpts or repeat their \
+labels: the app shows the sources under your answer.
 - The excerpts are only the passages retrieved for this question, not the whole course. When \
 asked which chapters or topics are available, answer from the list of course material below.
 - Earlier messages, if any, are the conversation so far. Use them to understand follow-up \
@@ -118,6 +123,19 @@ def needs_rewrite(question: str) -> bool:
     return any(len(w) >= 4 and "".join(sorted(w)) in _REFERS_BACK_LETTERS for w in words)
 
 
+# Best-excerpt similarity below which the excerpts probably do not cover the question. Measured
+# with nvidia/nemotron-3.5-embed-1b on the course textbook: off-syllabus eval questions scored
+# 0.12-0.25, in-scope ones 0.23 and up (0.28 and up for topic questions). Below this value the
+# model is told that the excerpts match weakly (see build_messages); the report and the eval use
+# the same value to flag weak retrieval.
+WEAK_MATCH_SCORE = 0.25
+
+WEAK_MATCH_NOTE = (
+    "Note: these excerpts match the question only weakly (best similarity {score:.2f}). If they "
+    "do not answer it, say that the question is outside the course material instead of answering "
+    "from general knowledge."
+)
+
 HISTORY_ANSWER_CHARS = 1500  # of each earlier answer sent with a follow-up question
 REWRITE_ANSWER_CHARS = 600  # of each earlier answer shown to the rewriter
 MAX_REWRITE_CHARS = 300  # a longer "rewrite" is treated as a failed rewrite
@@ -196,6 +214,9 @@ def build_messages(
         f"{source_label(n, h)}\n{h.chunk.text}" for n, h in enumerate(hits, start=1)
     )
     user = f"Course excerpts:\n<excerpts>\n{excerpts}\n</excerpts>\n\nQuestion: {question}"
+    best = max((h.score for h in hits), default=None)
+    if best is not None and best < WEAK_MATCH_SCORE:
+        user += "\n\n" + WEAK_MATCH_NOTE.format(score=best)
     messages.append(HumanMessage(content=user))
     return messages
 

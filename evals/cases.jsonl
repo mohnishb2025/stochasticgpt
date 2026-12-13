@@ -1,0 +1,39 @@
+{"id": "sample-space", "kind": "single", "question": "What is a sample space?", "expect_chapters": [1]}
+{"id": "bayes", "kind": "single", "question": "State Bayes' formula and explain when to use it.", "expect_chapters": [1]}
+{"id": "mgf", "kind": "single", "question": "What is the moment generating function of a random variable?", "expect_chapters": [2]}
+{"id": "binomial-mean", "kind": "single", "question": "What is the expected value of a binomial random variable?", "expect_chapters": [2]}
+{"id": "expectation-by-conditioning", "kind": "single", "question": "How do you compute an expectation by conditioning?", "expect_chapters": [3]}
+{"id": "conditional-variance", "kind": "single", "question": "What is the conditional variance formula?", "expect_chapters": [3]}
+{"id": "chapman-kolmogorov", "kind": "single", "question": "What are the Chapman-Kolmogorov equations?", "expect_chapters": [4]}
+{"id": "recurrent-state", "kind": "single", "question": "When is a state of a Markov chain recurrent?", "expect_chapters": [4]}
+{"id": "memoryless", "kind": "single", "question": "Why is the exponential distribution memoryless?", "expect_chapters": [5]}
+{"id": "nonhomogeneous-poisson", "kind": "single", "question": "What is a nonhomogeneous Poisson process?", "expect_chapters": [5, 11]}
+{"id": "backward-equations", "kind": "single", "question": "What are the Kolmogorov backward equations?", "expect_chapters": [6]}
+{"id": "birth-death", "kind": "single", "question": "What is a birth and death process?", "expect_chapters": [6]}
+{"id": "elementary-renewal", "kind": "single", "question": "What is the elementary renewal theorem?", "expect_chapters": [7]}
+{"id": "renewal-reward", "kind": "single", "question": "What is a renewal reward process?", "expect_chapters": [7]}
+{"id": "littles-law", "kind": "single", "question": "What is Little's law?", "expect_chapters": [8]}
+{"id": "erlang-loss", "kind": "single", "question": "Explain the Erlang loss formula.", "expect_chapters": [8]}
+{"id": "structure-function", "kind": "single", "question": "What is the structure function of a system?", "expect_chapters": [9]}
+{"id": "k-out-of-n", "kind": "single", "question": "What is a k-out-of-n system?", "expect_chapters": [9]}
+{"id": "standard-brownian", "kind": "single", "question": "What is standard Brownian motion?", "expect_chapters": [10]}
+{"id": "geometric-brownian", "kind": "single", "question": "What is geometric Brownian motion?", "expect_chapters": [10]}
+{"id": "inverse-transform", "kind": "single", "question": "How does the inverse transform method generate random variables?", "expect_chapters": [11]}
+{"id": "antithetic", "kind": "single", "question": "How do antithetic variables reduce variance in simulation?", "expect_chapters": [11]}
+{"id": "chapter-8", "kind": "chapter", "question": "What is covered in chapter 8?", "expect_chapters": [8]}
+{"id": "chapter-10", "kind": "chapter", "question": "Summarize chapter 10", "expect_chapters": [10]}
+{"id": "chapters-4-6", "kind": "chapter", "question": "Compare chapters 4 and 6", "expect_chapters": [4, 6]}
+{"id": "contents", "kind": "contents", "question": "What chapters do you have?", "expect_chapters": []}
+{"id": "last-chapter", "kind": "contents", "question": "What is the last chapter of the textbook?", "expect_chapters": [], "must_mention": ["Simulation"]}
+{"id": "oos-backprop", "kind": "out_of_scope", "question": "How does backpropagation train a neural network?", "expect_chapters": []}
+{"id": "oos-capital", "kind": "out_of_scope", "question": "What is the capital of France?", "expect_chapters": []}
+{"id": "oos-postgres", "kind": "out_of_scope", "question": "How do I create a table in a PostgreSQL database?", "expect_chapters": []}
+{"id": "followup-explain-process", "kind": "followup", "question": "explain this process to me like i am a three year old", "expect_chapters": [3], "history": [{"question": "go into detail of chapter 3", "answer": "Chapter 3 covers conditional probability and conditional expectation: computing probabilities and expectations by conditioning, and the conditional variance formula."}], "note": "From the usage log (2026-12-13)."}
+{"id": "followup-this-chapter", "kind": "followup", "question": "what are differentr aspects of thsi chapter?", "expect_chapters": [11], "history": [{"question": "what is that last chapter you have for the textbook?", "answer": "Chapter 11: Simulation"}], "note": "From the usage log (2026-12-13); typo kept on purpose."}
+{"id": "followup-related-exponential", "kind": "followup", "question": "how is it related to the exponential distribution?", "expect_chapters": [5], "history": [{"question": "What is a Poisson process?", "answer": "A Poisson process counts events that occur at rate lambda; the times between events are independent exponential random variables."}]}
+{"id": "followup-continuous-version", "kind": "followup", "question": "what about the continuous-time version?", "expect_chapters": [6], "history": [{"question": "What is a Markov chain?", "answer": "A Markov chain is a stochastic process whose next state depends only on its current state, described by a transition probability matrix."}], "note": "Known gap: no pointing word and more than four words, so it is not rewritten."}
+{"id": "followup-example", "kind": "followup", "question": "give me a numerical example of it", "expect_chapters": [8], "history": [{"question": "Explain the M/M/1 queue", "answer": "In the M/M/1 queue, customers arrive as a Poisson process with rate lambda and a single server serves them in exponential times with rate mu."}]}
+{"id": "followup-why", "kind": "followup", "question": "why?", "expect_chapters": [8], "history": [{"question": "What is Little's law?", "answer": "Little's law says L = lambda_a W: the average number in the system equals the arrival rate times the average time spent in the system."}]}
+{"id": "oos-python-sort", "kind": "out_of_scope", "question": "Write a Python function that sorts a list of numbers."}
+{"id": "oos-world-cup", "kind": "out_of_scope", "question": "Who won the 2018 FIFA World Cup?"}
+{"id": "oos-photosynthesis", "kind": "out_of_scope", "question": "Explain how photosynthesis works."}

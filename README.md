@@ -6,7 +6,7 @@ those PDFs say, and cites the file and page each answer comes from.
 
 - **Web app** (Streamlit): chat interface, index builder with progress, expandable sources under
   every answer.
-- **Command line**: `stochasticgpt ingest | ask | doctor | report | ui`.
+- **Command line**: `stochasticgpt ingest | ask | doctor | report | eval | ui`.
 - **Grounded answers**: the model is told to answer only from the retrieved excerpts and to cite
   them as `[file p.N]`; the excerpts it was given are shown under each answer.
 - **Persistent index**: the textbook is embedded once and saved to disk (FAISS + JSON Lines), so
@@ -18,6 +18,9 @@ those PDFs say, and cites the file and page each answer comes from.
   conversation, and a follow-up such as "explain this process like I'm five" is rewritten into a
   standalone search ("explain conditional probability (chapter 3) like I'm five") before
   retrieving excerpts.
+- **Eval system**: `stochasticgpt eval` scores the tutor on 39 labelled questions (retrieval,
+  automatic answer checks, optional grading by a second model) and compares runs, so a change of
+  prompt, setting or model can be measured before it ships.
 - **Question log and feedback**: every question, the excerpts retrieved for it and the answer are
   logged locally, with thumbs up/down and comments from the web app; `stochasticgpt report`
   turns the log into a list of things to improve.
@@ -129,6 +132,8 @@ stochasticgpt ask "What is the memoryless property of the exponential distributi
 | `stochasticgpt ingest` | Reads every PDF under the data directory, splits pages into chunks, embeds them and writes a fresh index. Run it again whenever you add, remove or change PDFs. |
 | `stochasticgpt ask "<question>"` | Answers one question, streaming the reply, then lists the excerpts used. `--no-sources` hides them. |
 | `stochasticgpt doctor` | Checks the API key, PDFs, index (and whether it is out of date) and whether both models are in NVIDIA's catalog. `--live` also makes one embedding call and one chat call. Exits with status 1 if anything is wrong. |
+| `stochasticgpt eval` | Runs the labelled questions in `evals/cases.jsonl` and prints retrieval scores, answer checks and (with `--judge`) a judge model's grades, overall and per kind, plus the failures. Saves a results file in `evals/results/`. See [Evaluating the tutor](#evaluating-the-tutor). |
+| `stochasticgpt eval-import` | Turns questions from the question log into draft eval cases (`evals/candidates.jsonl`) for you to label. |
 | `stochasticgpt report` | Summarises the question log: outcomes and response times, thumbs-down answers with comments, questions whose best excerpt scored low (`--weak-score`, default 0.25), answers saying the material was missing, errors and interrupted answers, and which chapters answers came from or were never used. Follow-ups show what they were searched as. `--limit` caps each list (default 10). |
 | `stochasticgpt ui [streamlit options]` | Starts the Streamlit app. Extra options go to `streamlit run`, for example `stochasticgpt ui --server.port 8600`. |
 | `python -m stochasticgpt ...` | Same commands without the console script. |
@@ -255,6 +260,61 @@ The log stays on your machine (`logs/` is git-ignored) and contains everything u
 other people use your copy of the app, tell them their questions are logged, or set
 `STOCHASTICGPT_LOGGING=off`.
 
+## Evaluating the tutor
+
+`stochasticgpt eval` asks the tutor a fixed set of questions and scores the results, so you can
+tell whether a change (prompt, chunking, `top_k`, a different model) made it better or worse.
+
+**The questions** live in `evals/cases.jsonl`, one JSON object per line (format in
+[docs/DATA_MODEL.md](docs/DATA_MODEL.md#eval-cases)). The 39 included cases are:
+
+| Kind | Count | Example | Passes when |
+|---|---|---|---|
+| `single` | 22 | "What is Little's law?" (2 per chapter) | the expected chapter is retrieved and the answer cites excerpts |
+| `chapter` | 3 | "Summarize chapter 10" | excerpts come from the named chapter(s) |
+| `followup` | 6 | "explain this process to me like i am a three year old" after a chapter 3 question | the follow-up still finds its chapter |
+| `contents` | 2 | "What chapters do you have?" | every chapter (or a required phrase) is named |
+| `out_of_scope` | 6 | "What is the capital of France?" | the answer says the material does not cover it (decided by the judge when it runs) |
+
+Each topic question's expected chapter was checked against the textbook text (the topic's key
+term occurs mainly in that chapter). Two follow-ups are real questions from the usage log.
+
+**What is measured**
+
+- **Retrieval** (no judging needed): `ret.hit`, the share of cases where an expected chapter is
+  among the excerpts; `ret.prec`, the share of excerpts that come from an expected chapter; `MRR`,
+  the mean of 1 / rank of the first right excerpt.
+- **Answer checks** (deterministic): `not_empty`; `valid_citations` (every `[n]` exists);
+  `cites_excerpts`; `no_label_list` (does not open by copying the excerpt labels);
+  `mentions_required` for contents questions; `says_not_covered` for off-syllabus questions
+  (the judge's verdict when `--judge` is used, otherwise detected by wording).
+- **Judge** (`--judge`): another model reads the question, the excerpts and the answer and
+  scores 1-5 for **g**rounded (claims supported by the excerpts), **a**nswers the question, and
+  **c**larity. It checks the answer against the excerpts, not against mathematical truth, and it
+  can be wrong; its one-line comment for each answer is in the results file for spot checks. Use a
+  different model than the one being tested (`--judge-model`), so a model is not grading itself.
+
+```powershell
+stochasticgpt eval --retrieval-only              # fast: retrieval only (follow-up rewrites still call the model)
+stochasticgpt eval --judge --judge-model nvidia/nemotron-3-ultra-550b-a55b
+stochasticgpt eval --chat-model z-ai/glm-5.3-flash --baseline evals\results\<earlier-run>.json
+stochasticgpt eval --kind followup --repeat 3    # one kind, three runs to average out randomness
+stochasticgpt eval --rescore evals\results\<run>.json   # re-apply changed checks to saved answers (no model calls)
+```
+
+Results of the runs so far, including the comparison with GLM 5.3 Flash and the prompt change
+they led to, are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#eval-system-stochasticgpt-eval).
+
+The output is a table (overall and per kind; with `--baseline`, changes are shown in brackets)
+followed by every failing case and why it failed. Results, including each answer, are saved in
+`evals/results/` (git-ignored). A full run with the judge makes about three model calls per case.
+
+**Adding cases from real usage:** `stochasticgpt eval-import` writes each logged question to
+`evals/candidates.jsonl`, with follow-ups' earlier turns rebuilt from the same session. Fill in
+`expect_chapters` (or change `kind` to `contents` / `out_of_scope`) and copy the ones you want
+into `evals/cases.jsonl`. Labels are left empty on purpose: the right chapter has to come from
+someone who knows the course, not from what the tutor retrieved.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -283,11 +343,13 @@ stochasticgpt/
 │   ├── service.py       build_index(), load_tutor() and answer() (answers and logs), shared by CLI and app
 │   ├── interactions.py  Question / answer / feedback log (JSON Lines)
 │   ├── report.py        `stochasticgpt report`: summary of the log
+│   ├── evals.py         `stochasticgpt eval`: case files, scoring, judge, summaries
 │   ├── cli.py           `stochasticgpt` command
 │   ├── app.py           Streamlit web app
 │   └── __main__.py      `python -m stochasticgpt`
 ├── tests/               Offline test suite (fake models) + one opt-in live API test
 ├── docs/                Architecture and data model documentation
+├── evals/cases.jsonl    Labelled questions for `stochasticgpt eval`
 ├── data/textbook/       Your PDFs go here (git-ignored)
 ├── .env.example         Template for your local .env
 ├── pyproject.toml       Package metadata, dependencies, tool settings

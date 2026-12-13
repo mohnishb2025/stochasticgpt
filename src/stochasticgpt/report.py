@@ -8,23 +8,36 @@ import textwrap
 from collections import Counter
 
 from .ingest import SourceFile, document_order
+from .tutor import WEAK_MATCH_SCORE
 
 # Top retrieval score below which a question is listed under "weak retrieval", for review. Scores
 # depend on the embedding model. Measured with nvidia/nemotron-3.5-embed-1b on the course textbook:
 # specific questions that found the right passage scored about 0.28-0.63; short questions such as
 # "explain chapter 8" scored 0.24-0.32 even when retrieval was right; off-target retrievals seen
-# while debugging scored 0.13-0.23. Tune it with `stochasticgpt report --weak-score`.
-DEFAULT_WEAK_SCORE = 0.25
+# while debugging scored 0.13-0.23. The tutor uses the same value to warn the model (tutor.py).
+# Tune the report's cutoff with `stochasticgpt report --weak-score`.
+DEFAULT_WEAK_SCORE = WEAK_MATCH_SCORE
 
 # Phrases a model uses when the excerpts did not contain the answer. A heuristic: it can miss
 # some answers and flag others, so the report labels the section as such.
 _NOT_FOUND = re.compile(
-    r"(excerpts?|context|material|passages?)[^.]{0,40}\b(do|does|did)\s?(n[o']t)\s"
-    r"(contain|cover|include|mention|provide|address|discuss)"
-    r"|\bnot (covered|included|mentioned|provided|addressed|discussed) in the\b"
-    r"|\bcould(n'?t| not) find\b",
+    r"\b(do|does|did)\s?n[o']t\s(contain|cover|include|mention|provide|address|discuss|explain)\b"
+    r"|\b(don't|do not|does not|doesn't) have (any )?(information|material)\b"
+    r"|\b(there is|there's|i have|i found|contains?) no (relevant )?(material|information)\b"
+    r"|\bnot (covered|mentioned|addressed|discussed) (in|by) the\b"
+    r"|\bcould(n'?t| not) find\b"
+    r"|\b(cannot|can't|unable to) answer\b"
+    r"|\b(outside|beyond|not part of) (of )?(the|this) course\b"
+    r"|\b(isn't|is not|aren't|are not) covered\b"
+    r"|\boutside (of )?(my|the|this) scope\b"
+    r"|\b(cannot|can't) help with (that|this)\b",
     re.IGNORECASE,
 )
+
+
+def says_material_missing(answer: str) -> bool:
+    """True when an answer's wording says the course material did not cover the question."""
+    return bool(_NOT_FOUND.search(answer.replace("\u2019", "'")))  # curly apostrophes too
 
 
 def _latest_feedback(records: list[dict]) -> dict[str, dict]:
@@ -146,7 +159,7 @@ def build_report(
     not_found = [
         r
         for r in interactions
-        if r.get("outcome") == "no_context" or _NOT_FOUND.search(r.get("answer", ""))
+        if r.get("outcome") == "no_context" or says_material_missing(r.get("answer", ""))
     ]
     section("Answers saying the material was missing (detected by wording, may be incomplete)")
     out.append(f"{len(not_found)} answer(s)")

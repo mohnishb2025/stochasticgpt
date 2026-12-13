@@ -35,3 +35,7 @@ logs/
 
 # Streamlit agent skills (environment-specific symlinks from `streamlit skills`)
 .agents/
+
+# Eval results (contain generated answers) and draft cases imported from the log
+evals/results/
+evals/candidates.jsonl

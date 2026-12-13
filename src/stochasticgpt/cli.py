@@ -1,4 +1,4 @@
-"""Command line interface: ``stochasticgpt ingest | ask | doctor | report | ui``."""
+"""Command line interface: ``stochasticgpt ingest | ask | doctor | report | eval | ui``."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 from dotenv import find_dotenv, load_dotenv
 
-from . import __version__, providers
+from . import __version__, evals, providers
 from .config import API_KEY_URL, ConfigError, Settings
 from .ingest import find_pdfs
 from .interactions import new_id
@@ -159,6 +159,94 @@ def cmd_report(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_eval(settings: Settings, args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
+    if args.rescore:
+        from .tutor import contents_list
+
+        manifest = read_manifest(settings.index_dir)
+        contents = contents_list(manifest.documents) if manifest else ""
+        data = evals.rescore(evals.load_results(args.rescore), contents)
+        baseline = evals.load_results(args.baseline)["summary"] if args.baseline else None
+        print(evals.render_summary(data["summary"], data["meta"], baseline), end="")
+        print("\nFailures\n--------")
+        print(evals.failures(data["cases"], limit=args.limit), end="")
+        evals.save_results(args.rescore, data["meta"], data["summary"], data["cases"])
+        print(f"\nRe-checked and updated {args.rescore}")
+        return 0
+    cases = evals.load_cases(args.cases)
+    if args.kind:
+        cases = [c for c in cases if c.kind in args.kind]
+    if args.chat_model:
+        settings = replace(settings, chat_model=args.chat_model)
+    if args.thinking:
+        settings = replace(settings, thinking=args.thinking)
+    if args.max_tokens:
+        settings = replace(settings, max_tokens=args.max_tokens)
+    tutor = load_tutor(settings)
+    judge = None
+    if args.judge:
+        judge_model = args.judge_model or settings.chat_model
+        judge = providers.make_chat_model(replace(settings, chat_model=judge_model, thinking="off"))
+    judge_name = (args.judge_model or settings.chat_model) if args.judge else None
+    print(
+        f"Running {len(cases)} case(s) x {args.repeat} with {settings.chat_model}"
+        + (f", judged by {judge_name}" if judge else "")
+        + (" (retrieval only)" if args.retrieval_only else "")
+    )
+    results = []
+    for run in range(1, args.repeat + 1):
+        for number, case in enumerate(cases, start=1):
+            print(f"\r  run {run}: {number}/{len(cases)} {case.id[:40]:40s}", end="", flush=True)
+            results.append(
+                evals.run_case(
+                    tutor, case, judge=judge, retrieval_only=args.retrieval_only, run=run
+                )
+            )
+    print()
+    meta = evals.run_meta(settings, args.cases, len(cases), args.repeat, judge_name)
+    meta["retrieval_only"] = args.retrieval_only
+    summary = evals.summarize(results)
+    baseline = evals.load_results(args.baseline)["summary"] if args.baseline else None
+    print()
+    print(evals.render_summary(summary, meta, baseline), end="")
+    print("\nFailures\n--------")
+    print(evals.failures(results, limit=args.limit), end="")
+    out = args.out or Path("evals/results") / (
+        meta["timestamp"].replace(":", "").replace("+0000", "Z")
+        + "-"
+        + settings.chat_model.replace("/", "_")
+        + ".json"
+    )
+    evals.save_results(out, meta, summary, results)
+    print(f"\nSaved {out}")
+    return 0
+
+
+def cmd_eval_import(settings: Settings, args: argparse.Namespace) -> int:
+    import json
+
+    log = open_log(settings)
+    if not log.enabled:
+        print("Logging is off (STOCHASTICGPT_LOGGING=off): there is no log to import.")
+        return 1
+    drafts = evals.cases_from_log(log.read(), settings.history_turns)
+    if not drafts:
+        print(f"No questions in {settings.log_file}.")
+        return 1
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(
+        "".join(json.dumps(d, ensure_ascii=False) + "\n" for d in drafts), encoding="utf-8"
+    )
+    print(
+        f"Wrote {len(drafts)} draft case(s) to {args.out}. Fill in 'expect_chapters' for each "
+        "(or change 'kind' to contents / out_of_scope), then copy the ones you want into "
+        "evals/cases.jsonl."
+    )
+    return 0
+
+
 def cmd_ui(_settings: Settings, args: argparse.Namespace) -> int:
     app = Path(__file__).with_name("app.py")
     command = [sys.executable, "-m", "streamlit", "run", str(app), *args.extra]
@@ -204,6 +292,58 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit", type=int, default=10, help="maximum questions listed per section (default 10)"
     )
 
+    ev = sub.add_parser("eval", help="score the tutor on labelled questions (evals/cases.jsonl)")
+    ev.add_argument(
+        "--cases",
+        type=Path,
+        default=Path("evals/cases.jsonl"),
+        help="case file (default evals/cases.jsonl)",
+    )
+    ev.add_argument(
+        "--kind",
+        action="append",
+        choices=evals.KINDS,
+        help="only run cases of this kind (repeatable)",
+    )
+    ev.add_argument(
+        "--retrieval-only",
+        action="store_true",
+        help="score retrieval only: no answers, no chat calls except follow-up rewrites",
+    )
+    ev.add_argument(
+        "--judge",
+        action="store_true",
+        help="also have a model grade each answer (grounded, answers question, clarity)",
+    )
+    ev.add_argument("--judge-model", help="model that grades (default: the chat model)")
+    ev.add_argument("--chat-model", help="chat model to evaluate (default: configured one)")
+    ev.add_argument(
+        "--thinking",
+        choices=("off", "on", "default"),
+        help="override STOCHASTICGPT_THINKING for this run",
+    )
+    ev.add_argument("--max-tokens", type=int, help="override STOCHASTICGPT_MAX_TOKENS")
+    ev.add_argument("--repeat", type=int, default=1, help="run every case N times (default 1)")
+    ev.add_argument("--baseline", type=Path, help="earlier results file to compare against")
+    ev.add_argument(
+        "--out", type=Path, help="results file (default evals/results/<time>-<model>.json)"
+    )
+    ev.add_argument("--limit", type=int, default=15, help="failures listed (default 15)")
+    ev.add_argument(
+        "--rescore",
+        type=Path,
+        metavar="RESULTS",
+        help="re-run the answer checks on a saved results file (no model calls)",
+    )
+
+    imp = sub.add_parser("eval-import", help="turn logged questions into draft eval cases")
+    imp.add_argument(
+        "--out",
+        type=Path,
+        default=Path("evals/candidates.jsonl"),
+        help="draft case file (default evals/candidates.jsonl)",
+    )
+
     sub.add_parser(
         "ui",
         help="start the Streamlit web app (extra arguments go to `streamlit run`)",
@@ -216,6 +356,8 @@ COMMANDS = {
     "ask": cmd_ask,
     "doctor": cmd_doctor,
     "report": cmd_report,
+    "eval": cmd_eval,
+    "eval-import": cmd_eval_import,
     "ui": cmd_ui,
 }
 
@@ -230,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = Settings.from_env()
         return COMMANDS[args.command](settings, args)
-    except (ConfigError, NoDocumentsError, StoreError) as exc:
+    except (ConfigError, NoDocumentsError, StoreError, evals.EvalCaseError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

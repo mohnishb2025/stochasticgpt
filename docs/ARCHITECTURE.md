@@ -85,6 +85,10 @@ flowchart TD
     cli --> interactions
     cli --> report["report.py<br/>log summary"]
     report --> ingest
+    cli --> evals["evals.py<br/>eval runner"]
+    evals --> tutor
+    evals --> report
+    evals --> interactions
     service["service.py<br/>build_index · load_tutor · answer"] --> ingest
     service --> vectorstore
     service --> tutor
@@ -111,8 +115,9 @@ flowchart TD
 | `tutor.py` | Prompt construction (including the contents list), chapter detection in questions, retrieval, and streaming of the answer. | `SYSTEM_PROMPT`, `build_messages`, `contents_list`, `mentioned_chapters`, `source_label`, `Tutor.retrieve/stream/ask`, `Answer` |
 | `service.py` | The operations both front ends need. | `build_index`, `load_tutor`, `answer`, `open_log`, `NoDocumentsError` |
 | `interactions.py` | Append-only JSON Lines log of questions and feedback. | `InteractionLog`, `Interaction`, `Feedback`, `source_record` |
-| `report.py` | Turn the log into a plain-text list of things to improve. | `build_report`, `DEFAULT_WEAK_SCORE` |
-| `cli.py` | `stochasticgpt ingest/ask/doctor/report/ui` commands and error-to-exit-code handling. | `main`, `build_parser`, `cmd_*` |
+| `report.py` | Turn the log into a plain-text list of things to improve. | `build_report`, `says_material_missing`, `DEFAULT_WEAK_SCORE` |
+| `evals.py` | Load labelled eval cases, run them through the tutor, score retrieval and answers, ask a judge model, summarise and compare runs, draft cases from the log. | `load_cases`, `run_case`, `retrieval_scores`, `answer_checks`, `judge_messages`, `parse_judgement`, `summarize`, `render_summary`, `cases_from_log` |
+| `cli.py` | `stochasticgpt ingest/ask/doctor/report/eval/eval-import/ui` commands and error-to-exit-code handling. | `main`, `build_parser`, `cmd_*` |
 | `app.py` | Streamlit page: sidebar (index status and build, logging note), chat, sources, feedback buttons. | `main`, `sidebar`, `show_sources`, `feedback_controls`, `get_tutor`, `get_log` |
 
 `service.build_index` and `service.load_tutor` take optional `embeddings` and `llm` arguments.
@@ -379,6 +384,7 @@ A test checks this (`test_programming_errors_are_not_disguised_as_api_errors`).
 | Layer | How | Files |
 |---|---|---|
 | Unit | Settings parsing and validation; page extraction and chunking; vector store build/save/load/search, file schemas, mismatch and staleness checks; prompt construction; error classification. | `tests/test_config.py`, `test_ingest.py`, `test_vectorstore.py`, `test_tutor.py`, `test_providers.py` |
+| Eval system | Case file validation (and that the committed `evals/cases.jsonl` is valid), retrieval scores, answer checks per kind, judge reply parsing, `run_case` with and without judge, error and rate-limit handling, summaries, the `eval` and `eval-import` commands, drafts from the log. | `tests/test_evals.py` |
 | Follow-ups | `needs_rewrite`, rewrite prompt and reply cleaning (tags, rejects), history window, earlier turns in the prompt, rewrite used for search only, typed chapters only filter, logging of search query and history, web app follow-up end to end. | `tests/test_followups.py`, `tests/test_app.py` |
 | Chapters | Chapter detection (textbook-style title pages, appendix and fallbacks), chapter fields on files and chunks, headings in embedded text, v1 index rejection, chapter references in questions, chapter-filtered retrieval, contents list in the prompt. | `tests/test_chapters.py` |
 | Log and report | Log round trip, disabled log, malformed lines, write failures; `service.answer` outcomes (answered, empty reply, no context, errors in retrieval and streaming); every report section. | `tests/test_interactions.py`, `tests/test_report.py` |
@@ -390,6 +396,93 @@ The offline tests use `KeywordEmbeddings` (bag-of-words vectors, so related text
 closer) and `RecordingChatModel` (fixed reply, records prompts) from `tests/conftest.py`, and
 generate small PDFs with `make_pdf`. They make no network calls: the suite was run with all
 HTTP(S) traffic pointed at a closed local port and passed.
+
+### Eval system (`stochasticgpt eval`)
+
+Tests prove the code does what it was written to do; the eval measures how well the tutor
+answers. `evals.py` runs every case in `evals/cases.jsonl` (39 labelled questions: 22 topic
+questions, 2 per chapter; 3 chapter questions; 6 follow-ups, two of them from the usage log; 2
+contents questions; 6 off-syllabus questions) through the real tutor and records:
+
+- **Retrieval:** whether an expected chapter was among the excerpts (`ret.hit`), the share of
+  excerpts from expected chapters (`ret.prec`), and the mean reciprocal rank of the first right
+  excerpt (`MRR`). Labels were checked against the textbook: each topic's key term occurs mainly in
+  its expected chapter, which is how two labels were corrected before the first run.
+- **Answer checks:** `not_empty`, `valid_citations`, `cites_excerpts`, `no_label_list`,
+  `mentions_required` (contents questions), `says_not_covered` (off-syllabus questions: the
+  judge's `declined` verdict when the judge ran, otherwise the wording check
+  `says_material_missing`).
+- **Judge** (`--judge`): a second model gets the chapter list, the question, the excerpts and the
+  answer, and returns 1-5 scores for grounded, answers the question and clarity, plus whether the
+  answer declined, as JSON. `nvidia/nemotron-3-ultra-550b-a55b` is used as the judge: it was the largest model in the
+  catalog that answered quickly with valid JSON for this key (`mistral-large-4` timed out;
+  `glm-5.3-flash` took 56 s per grade). It is from
+  the same model family as the default chat model, so some family bias is possible.
+
+Running it found problems in the eval itself, all fixed before the results below. The judge
+did not see the chapter list, so it scored correct "which chapters" answers as ungrounded (1/5).
+The refusal wording check kept missing honest refusals: "there is no material that explains
+...", then "The question is outside the course material" (the phrase the new prompt asks for),
+then GLM's "I can’t answer this" (curly apostrophe), "isn't covered" and "outside my scope".
+That is why the judge's verdict now decides for off-syllabus cases. `stochasticgpt eval
+--rescore` re-applies changed checks to saved answers without calling any model, which is how
+the runs below were re-checked. Across the 64 in-scope answers of the baseline and GLM runs, the
+final wording check flagged one: a GLM answer noting "The excerpt doesn't include the
+surrounding setup", a remark about partial coverage.
+
+Baseline, default configuration and the original prompt (`nvidia/nemotron-3.5-lightning-30b-a3b`,
+thinking off, `top_k` 4), one run:
+
+| Kind | n | ret.hit | ret.prec | MRR | cites_excerpts | says_not_covered | judge g / a / c | median s |
+|---|---|---|---|---|---|---|---|---|
+| overall | 36 | 100% | 90% | 0.98 | 23% | 33% | 4.67 / 4.86 / 4.67 | 6.8 |
+| single | 22 | 100% | 91% | 0.98 | 18% | - | 5.00 / 5.00 / 4.68 | 5.8 |
+| chapter | 3 | 100% | 100% | 1.00 | 33% | - | 3.67 / 4.67 / 4.00 | 10.4 |
+| followup | 6 | 100% | 83% | 1.00 | 33% | - | 5.00 / 5.00 / 4.83 | 10.3 |
+| contents | 2 | - | - | - | - | - | 5.00 / 5.00 / 5.00 | 6.0 |
+| out_of_scope | 3 | - | - | - | - | 33% | 2.33 / 3.67 / 4.67 | 7.1 |
+
+`not_empty`, `valid_citations`, `no_label_list` and `mentions_required` passed for every case.
+What this says:
+
+- Retrieval is not the weak point: the right chapter came back for every case.
+- The tutor often does not cite: only 23% of answers contain an `[n]` citation, although the
+  judge rates the content as grounded. Short factual answers ("What is Little's law?") were
+  correct but uncited.
+- It answers off-syllabus questions from general knowledge: "What is the capital of France?" got
+  "Paris is the capital of France." In this run it declined 1 of 3 off-syllabus questions; in the
+  run before the eval fixes it declined backpropagation and PostgreSQL, so this varies between runs.
+  `--repeat` averages over runs.
+
+**First fix, measured.** Two rules were added to `SYSTEM_PROMPT`: questions not about the course
+must not be answered from general knowledge (say it is outside the course material and name a
+related topic), and every statement or formula taken from an excerpt must be cited, with at
+least one citation in every answer. When the best excerpt scores below `WEAK_MATCH_SCORE` (0.25;
+off-syllabus eval questions scored 0.12-0.25, in-scope ones 0.23 and up), the user message also
+says the excerpts match only weakly. Three more off-syllabus cases were added first, so the fix
+was measured on six. Results (one run each, judge `nemotron-3-ultra`):
+
+| Run | Cases | Cites excerpts | Declines off-syllabus | valid_citations | Judge g / a / c | Median s | Errors |
+|---|---|---|---|---|---|---|---|
+| Nemotron Lightning, original prompt | 36 | 23% | 33% (3 cases) | 100% | 4.67 / 4.86 / 4.67 | 6.8 | 0 |
+| Nemotron Lightning, new prompt | 39 | 84% | 100% (6 cases) | 97% | 4.90 / 5.00 / 4.72 | 6.7 | 0 |
+| GLM 5.3 Flash, original prompt | 36 | 97% | 100% (3 cases) | 100% | 4.88 / 4.88 / 4.88 | 30.0 | 2 timeouts, 1 empty answer |
+
+Retrieval was the same in all three (100% hit, 90% precision). Off-syllabus declines measured
+twice on the six cases with the wording check: 7 of 12 before the change, 11 of 12 after (the
+miss is "write a Python function that sorts a list", which the model answered with the
+quicksort algorithm the textbook analyses, citing it).
+
+**Model choice.** `z-ai/glm-5.3-flash` (the only GLM model in NVIDIA's catalog) cited more
+consistently with the original prompt, but it is a reasoning model: it needed `--max-tokens
+8192` (with 2048 it returned no text), took a median 30 s per answer, timed out twice at the
+client's 60 s limit, and once returned no text even with 8,192 tokens. With the new prompt,
+Nemotron Lightning matches it on these measures at about a quarter of the time, so it stays the
+default. GLM was not re-run with the new prompt. `moonshotai/kimi-k3.1-pro` is listed in the
+catalog but returned HTTP 404 for this key, so it could not be evaluated.
+
+Still open: 5 of the 31 in-scope answers (16%) carry no citation, and one compared two chapters with an invalid
+citation number.
 
 ## 11. Scale and performance
 
@@ -436,6 +529,7 @@ beyond that an approximate index (FAISS IVF or HNSW) would be the next step.
 | Numbered citations | File-name citations | In a small test, file-name labels produced wrong citations and numbers did not. | The reader maps numbers to the sources list. |
 | Full rebuild on change | Incremental add/remove | Simple, always consistent. | Re-embeds everything (about 75 s for the textbook). |
 | Chapter heading in the embedded text, plus a filter for named chapters | Heading only; filter only; separate chapter classifier | Heading helps every question about a chapter's topic; the filter makes explicit "chapter N" questions exact. Both measured (section 6). | Index format changed (v2), so old indexes must be rebuilt; the filter ranks every vector. |
+| Eval with deterministic checks plus an optional model judge | Judge only; human grading only | Retrieval and format checks are exact and free; the judge covers what checks cannot (groundedness, clarity), and its comment per answer allows spot checks. | Judge calls cost time and can be wrong or biased. |
 | Local JSON Lines log | A database; a hosted analytics service | No server, readable with any tool, nothing leaves the machine. | One file grows without limit; no multi-machine aggregation. |
 | Rewrite follow-ups for search only, gated by `needs_rewrite` | Send history without rewriting; rewrite every question; use the rewrite in the prompt and chapter filter | Measured on the logged session (section 7): fixes the follow-ups without touching standalone questions, and a bad rewrite cannot change the answer's reading of the question. | One extra model call (about 1 s) per follow-up; the gate is a word list and can miss a follow-up. |
 
@@ -465,4 +559,9 @@ beyond that an approximate index (FAISS IVF or HNSW) would be the next step.
 - **The report's thresholds are heuristics.** The weak-retrieval cutoff depends on the embedding
   model, and "material was missing" is detected by wording. They point at questions to read, not
   verdicts.
+- **The eval set is small and runs are noisy.** 36 cases, mostly one per topic; one run can flip
+  an off-syllabus answer between declining and answering. Use `--repeat` before trusting small
+  differences, and grow the set from the log with `eval-import`.
+- **The judge is a model too.** It checks answers against the excerpts, not mathematical truth,
+  and the default judge shares a model family with the default chat model.
 - **The log is never rotated.** It grows by roughly the length of each answer per question.

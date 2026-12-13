@@ -80,3 +80,20 @@ def test_a_reply_with_no_text_explains_the_token_budget():
     hits = [Hit(Chunk(0, "a.pdf", 1, "text"), 0.5)]
     tutor = Tutor(store=None, embeddings=KeywordEmbeddings(), llm=RecordingChatModel(reply=""))
     assert "".join(tutor.stream("q", hits)).strip() == EMPTY_REPLY_ANSWER
+
+
+def test_weakly_matching_excerpts_come_with_a_warning():
+    from stochasticgpt.tutor import WEAK_MATCH_SCORE
+
+    weak = [Hit(Chunk(0, "a.pdf", 1, "text"), WEAK_MATCH_SCORE - 0.1)]
+    strong = [Hit(Chunk(0, "a.pdf", 1, "text"), WEAK_MATCH_SCORE + 0.1)]
+    weak_message = build_messages("What is the capital of France?", weak)[-1].content
+    assert "match the question only weakly (best similarity 0.15)" in weak_message
+    assert "outside the course material" in weak_message
+    assert "only weakly" not in build_messages("q", strong)[-1].content
+
+
+def test_system_prompt_forbids_general_knowledge_and_requires_citations():
+    assert "do not answer it from your own knowledge" in SYSTEM_PROMPT
+    assert "must contain at least one citation" in SYSTEM_PROMPT
+    assert "L = \\lambda_a W [1]" in SYSTEM_PROMPT
