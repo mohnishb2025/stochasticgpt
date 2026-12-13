@@ -177,6 +177,73 @@ The report lists what to look at first:
 - **Errors and empty replies**, with the error message.
 - **Chapter usage**, including chapters no question ever reached.
 
+### Viewing the log
+
+**Where it is.** `logs/interactions.jsonl` inside the folder you started the app or CLI from
+(change it with `STOCHASTICGPT_LOG_FILE`; the web app's sidebar shows the path). The log is
+written on the computer that runs the app. If a tester uses your running app in their browser
+(for example through the "Network URL" Streamlit prints), their questions land in your log. If
+they run their own copy, ask them to send you their `logs/interactions.jsonl`.
+
+A question is written once its answer has finished; a rating or comment is written as soon as it
+is clicked or entered. Run these from the project folder.
+
+**Summary of what to improve:**
+
+```powershell
+stochasticgpt report
+```
+
+**Watch questions arrive live** while someone tests (in a second terminal; Ctrl+C to stop):
+
+```powershell
+Get-Content logs\interactions.jsonl -Wait -Tail 5
+```
+
+```bash
+tail -f logs/interactions.jsonl      # macOS / Linux
+```
+
+**List the questions** (time, web or CLI, outcome, question):
+
+```powershell
+Get-Content logs\interactions.jsonl -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.type -eq "interaction" } | Select-Object -Last 20 timestamp, interface, outcome, question | Format-Table -AutoSize -Wrap
+```
+
+```bash
+python -c "import json; [print(r['timestamp'][:19], r['interface'], r['outcome'], r['question'], sep=' | ') for r in map(json.loads, open('logs/interactions.jsonl', encoding='utf-8')) if r['type'] == 'interaction']"
+```
+
+**List the feedback** (thumbs up/down and comments):
+
+```powershell
+Get-Content logs\interactions.jsonl -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.type -eq "feedback" } | Select-Object timestamp, rating, comment | Format-Table -AutoSize -Wrap
+```
+
+```bash
+python -c "import json; [print(r['timestamp'][:19], r['rating'], r['comment'], sep=' | ') for r in map(json.loads, open('logs/interactions.jsonl', encoding='utf-8')) if r['type'] == 'feedback']"
+```
+
+**See one full record** (the latest), including the excerpts retrieved and the whole answer:
+
+```powershell
+Get-Content logs\interactions.jsonl -Encoding UTF8 -Tail 1 | ConvertFrom-Json | Format-List
+```
+
+The file is plain text, so any editor can open it too: each line is one JSON record.
+
+**Report on a tester's log file** they sent you:
+
+```powershell
+$env:STOCHASTICGPT_LOG_FILE = "C:\path\to\their-interactions.jsonl"; stochasticgpt report
+```
+
+```bash
+STOCHASTICGPT_LOG_FILE=/path/to/their-interactions.jsonl stochasticgpt report
+```
+
+### Privacy
+
 The log stays on your machine (`logs/` is git-ignored) and contains everything users typed. If
 other people use your copy of the app, tell them their questions are logged, or set
 `STOCHASTICGPT_LOGGING=off`.
